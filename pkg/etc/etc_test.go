@@ -1,8 +1,12 @@
 package etc
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -10,6 +14,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/container-registry/dependencytrack-harbor-adapter/pkg/dtrack"
 )
 
 func TestGetConfigDefaults(t *testing.T) {
@@ -75,6 +81,59 @@ func TestCheck_RedisUnreachable(t *testing.T) {
 	err = Check(context.Background(), cfg, fakeVersioner{v: "v"}, fakePinger{err: errors.New("connection refused")}, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "redis not reachable")
+}
+
+// A Dependency-Track that is down or rejects the key must not stop the adapter.
+// If it exited, it would not come back when Dependency-Track does.
+func TestCheck_DependencyTrackDownDoesNotStopStartup(t *testing.T) {
+	cases := []struct {
+		name    string
+		status  int // 0 means nothing is listening
+		wantLog string
+	}{
+		{"unreachable", 0, "Dependency-Track is not available"},
+		{"server error", http.StatusBadGateway, "Dependency-Track is not available"},
+		{"wrong key", http.StatusUnauthorized, "Dependency-Track rejected the API key"},
+		{"forbidden key", http.StatusForbidden, "Dependency-Track rejected the API key"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLogs(t)
+			client := dtrackAnswering(t, tc.status)
+			cfg, err := GetConfig()
+			require.NoError(t, err)
+			cfg.Syft.WorkDir = t.TempDir()
+			cfg.Store.Backend = "memory"
+			cfg.DTrack.URL = "http://dtrack.example"
+
+			require.NoError(t, Check(context.Background(), cfg, nil, nil, client))
+			assert.Contains(t, logs.String(), tc.wantLog)
+		})
+	}
+}
+
+func captureLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	return &buf
+}
+
+// dtrackAnswering returns a client for a server that always answers with status,
+// or for a closed port when status is 0.
+func dtrackAnswering(t *testing.T, status int) dtrack.Client {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(status)
+	}))
+	if status == 0 {
+		srv.Close()
+	} else {
+		t.Cleanup(srv.Close)
+	}
+	return dtrack.NewClient(dtrack.Config{BaseURL: srv.URL, APIKey: "k", Timeout: 5 * time.Second})
 }
 
 func TestSweepStaleWorkDirs(t *testing.T) {

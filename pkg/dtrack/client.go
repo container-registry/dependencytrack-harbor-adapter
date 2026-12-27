@@ -24,6 +24,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -53,6 +54,17 @@ const maxErrorBody = 4096
 // PUT /api/v1/project with an upload-scoped key is 403, while the same upload
 // without parentName is 200.
 const missingParentMarker = "parent project could not be found"
+
+// pingTimeout bounds a Ping. It runs at startup and on every readiness probe, so
+// the much longer upload timeout does not fit.
+const pingTimeout = 5 * time.Second
+
+// Ping wraps its failures in one of these two. A rejected key needs an operator;
+// an outage may pass by itself.
+var (
+	ErrAPIKeyRejected = errors.New("Dependency-Track rejected the API key")
+	ErrUnavailable    = errors.New("Dependency-Track is not available")
+)
 
 // UploadRequest is one BOM upload.
 type UploadRequest struct {
@@ -99,6 +111,7 @@ type Client interface {
 	// Upload submits a CycloneDX document, creating the project if needed.
 	Upload(ctx context.Context, req UploadRequest) error
 	// Ping reports whether Dependency-Track is reachable and the API key works.
+	// It fails with ErrAPIKeyRejected or ErrUnavailable.
 	Ping(ctx context.Context) error
 }
 
@@ -191,14 +204,22 @@ func (c *client) submit(ctx context.Context, req UploadRequest) (string, error) 
 
 func (c *client) Ping(ctx context.Context) error {
 	// /api/version is unauthenticated, which would make it a liveness check
-	// only. This one requires a valid key, so a bad or unprivileged API key
-	// fails readiness at startup instead of on the first scan.
+	// only. This one requires a valid key, so a bad API key fails readiness
+	// instead of the first scan.
+	ctx, cancel := context.WithTimeout(ctx, pingTimeout)
+	defer cancel()
 	resp, err := c.do(ctx, http.MethodGet, "/api/v1/team/self", nil)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	return checkStatus(resp)
+	if err := checkStatus(resp); err != nil {
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			return fmt.Errorf("%w: %w", ErrAPIKeyRejected, err)
+		}
+		return fmt.Errorf("%w: %w", ErrUnavailable, err)
+	}
+	return nil
 }
 
 func (c *client) do(ctx context.Context, method, path string, body []byte) (*http.Response, error) {

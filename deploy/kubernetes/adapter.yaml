@@ -105,11 +105,12 @@ spec:
             httpGet: {path: /probe/healthy, port: http}
             periodSeconds: 10
           readinessProbe:
-            # Readiness covers Redis and, at startup, Dependency-Track. A failing
-            # readiness here is what keeps Harbor from dispatching scans that
-            # would be dropped.
+            # Readiness covers Redis and Dependency-Track. A failing readiness
+            # here is what keeps Harbor from dispatching scans that would be
+            # dropped. The Dependency-Track check gives up after 5 seconds.
             httpGet: {path: /probe/ready, port: http}
             periodSeconds: 10
+            timeoutSeconds: 6
           resources:
             requests:
               cpu: 100m

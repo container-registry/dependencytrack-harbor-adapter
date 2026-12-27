@@ -23,9 +23,9 @@ type Pinger interface {
 }
 
 // Check fails fast on an unusable environment: work dir must be writable, the
-// syft binary must be exec-able (captures its version once), Dependency-Track
-// must accept the API key, and Redis must be reachable when the store backend is
-// redis.
+// syft binary must be exec-able (captures its version once), and Redis must be
+// reachable when the store backend is redis. A failing Dependency-Track is only
+// logged: readiness reports it until it recovers.
 func Check(ctx context.Context, config Config, versioner Versioner, pinger Pinger, dtrack Pinger) error {
 	slog.Debug("Current process", slog.Int("pid", os.Getpid()))
 	slog.Debug("Current user",
@@ -65,14 +65,15 @@ func Check(ctx context.Context, config Config, versioner Versioner, pinger Pinge
 		slog.Info("syft binary is exec-able", slog.String("version", version))
 	}
 
-	// An unreachable Dependency-Track or a key without BOM_UPLOAD is a
-	// misconfiguration that would otherwise only show up as a per-scan upload
-	// failure, long after the deployment looked healthy.
+	// Dependency-Track may simply be starting later than the adapter. Exiting
+	// here would leave the adapter down after Dependency-Track is back.
 	if config.DTrack.URL != "" && dtrack != nil {
 		if err := dtrack.Ping(ctx); err != nil {
-			return fmt.Errorf("dependency-track not reachable at %s: %w", config.DTrack.URL, err)
+			slog.Error("Starting without Dependency-Track; not ready until it answers and accepts the API key",
+				slog.String("url", config.DTrack.URL), slog.String("err", err.Error()))
+		} else {
+			slog.Info("dependency-track is reachable", slog.String("url", config.DTrack.URL))
 		}
-		slog.Info("dependency-track is reachable", slog.String("url", config.DTrack.URL))
 	} else if config.DTrack.URL == "" {
 		slog.Warn("SCANNER_DTRACK_URL is unset; SBOMs will be returned to Harbor but not uploaded to Dependency-Track")
 	}
@@ -99,6 +100,22 @@ func Check(ctx context.Context, config Config, versioner Versioner, pinger Pinge
 	}
 
 	return nil
+}
+
+// Ready returns the readiness check: every given dependency must answer. A nil
+// Pinger is a dependency that is not configured.
+func Ready(redis, dtrack Pinger) func(ctx context.Context) error {
+	return func(ctx context.Context) error {
+		if redis != nil {
+			if err := redis.Ping(ctx); err != nil {
+				return fmt.Errorf("redis not reachable: %w", err)
+			}
+		}
+		if dtrack != nil {
+			return dtrack.Ping(ctx)
+		}
+		return nil
+	}
 }
 
 // SweepStaleWorkDirs removes leftover per-job scratch dirs (scan-*) at startup so
