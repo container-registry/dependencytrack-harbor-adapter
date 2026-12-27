@@ -1,4 +1,4 @@
-# dependencytrack-harbor-adapter
+# [POC] dependencytrack-harbor-adapter
 
 A [Harbor](https://goharbor.io) Pluggable Scanner Adapter that keeps a
 [Dependency-Track](https://dependencytrack.org) portfolio in sync with what is
@@ -9,14 +9,20 @@ SPDX document back to Harbor, and uploads the same inventory to Dependency-Track
 as CycloneDX. It advertises exactly one capability: `type: "sbom"`.
 
 > [!WARNING]
-> This adapter generates SBOMs. It has **no vulnerability scanner** of its own.
-> It must **complement**, not replace, a vulnerability scanner (such as Trivy) in
-> a Harbor deployment. Registering it as a project's only scanner leaves that
-> project with no vulnerability scanning at all.
+> This is a proof of concept. Two limits come with the design:
 >
-> That is by design. Dependency-Track does its own correlation: it mirrors NVD,
-> OSV, GitHub Advisories and EPSS and re-analyzes the whole portfolio daily. It
-> wants the component list, not a scanner's findings.
+> - Harbor allows one scanner per project. Choosing this adapter for a project
+>   replaces the Trivy results of that project. Harbor then shows its
+>   vulnerabilities as "Not Scanned" until you switch the scanner back.
+> - Nothing comes back to Harbor. SBOMs go one way to Dependency-Track, and Harbor
+>   shows no Dependency-Track findings.
+
+The adapter has no vulnerability scanner of its own. Dependency-Track finds the
+vulnerabilities, from the component list in the SBOM.
+
+See [docs/INTEGRATION.md](docs/INTEGRATION.md) for setup and further limits, and
+[examples/dependency-track](examples/dependency-track/README.md) for a compose
+example with Dependency-Track.
 
 ## How it works
 

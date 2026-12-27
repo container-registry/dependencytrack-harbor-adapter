@@ -1,0 +1,90 @@
+# Dependency-Track and the adapter on one host, for trying the integration out.
+# Not a production setup. The steps are in README.md next to this file.
+---
+name: dependencytrack-example
+
+services:
+  dtrack-postgres:
+    image: docker.io/library/postgres:18-alpine
+    environment:
+      POSTGRES_DB: dtrack
+      POSTGRES_USER: dtrack
+      POSTGRES_PASSWORD: ${DT_DB_PASSWORD:?set it in .env}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dtrack -d dtrack"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    volumes:
+      - postgres-data:/var/lib/postgresql
+
+  dtrack-api:
+    image: docker.io/dependencytrack/apiserver:5.2.3
+    depends_on:
+      dtrack-postgres:
+        condition: service_healthy
+    environment:
+      DT_DATASOURCE_URL: jdbc:postgresql://dtrack-postgres:5432/dtrack
+      DT_DATASOURCE_USERNAME: dtrack
+      DT_DATASOURCE_PASSWORD: ${DT_DB_PASSWORD:?set it in .env}
+      EXTRA_JAVA_OPTIONS: -Xmx3g
+    mem_limit: 4g
+    ports:
+      - "127.0.0.1:8081:8080"
+    volumes:
+      - apiserver-data:/data
+
+  dtrack-ui:
+    image: docker.io/dependencytrack/frontend:5.2.3
+    environment:
+      # Used by the browser, so this is the published address of dtrack-api.
+      API_BASE_URL: http://127.0.0.1:8081
+    ports:
+      - "127.0.0.1:8082:8080"
+
+  adapter-redis:
+    image: redis:7-alpine
+    networks: [adapter]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  dependencytrack-adapter:
+    image: ${ADAPTER_IMAGE:?set it in .env}
+    depends_on:
+      adapter-redis:
+        condition: service_healthy
+    # The adapter exits when Dependency-Track is not reachable at startup.
+    restart: unless-stopped
+    environment:
+      SCANNER_REDIS_URL: redis://adapter-redis:6379
+      SCANNER_API_AUTH_API_KEY: ${ADAPTER_API_KEY:?set it in .env}
+      SCANNER_DTRACK_URL: http://dtrack-api:8080
+      SCANNER_DTRACK_API_KEY: ${DT_API_KEY:?set it in .env}
+    user: "65532:65532"
+    read_only: true
+    # An image of 826 MB compressed peaked at 806 MB. If you raise
+    # SCANNER_SYFT_MAX_IMAGE_SIZE (1 GiB by default), raise this too.
+    mem_limit: 2g
+    # On disk. A tmpfs would count against the memory limit.
+    volumes:
+      - adapter-work:/home/scanner
+    ports:
+      - "127.0.0.1:8080:8080"
+    networks: [adapter, default, harbor]
+
+volumes:
+  postgres-data: {}
+  apiserver-data: {}
+  adapter-work: {}
+
+networks:
+  default: {}
+  adapter: {}
+  # Harbor's own network. Harbor reaches the adapter by service name, and the
+  # adapter reaches the registry address Harbor sends in the scan request.
+  harbor:
+    external: true
+    name: ${HARBOR_NETWORK:?set it in .env}
