@@ -5,15 +5,19 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/container-registry/dependencytrack-harbor-adapter/pkg/dtrack"
 	"github.com/container-registry/dependencytrack-harbor-adapter/pkg/etc"
 	"github.com/container-registry/dependencytrack-harbor-adapter/pkg/harbor"
 	"github.com/container-registry/dependencytrack-harbor-adapter/pkg/http/api"
@@ -322,4 +326,61 @@ func TestProbes(t *testing.T) {
 		h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, path, nil))
 		assert.Equal(t, http.StatusOK, rr.Code, path)
 	}
+}
+
+type failingPinger struct{ err error }
+
+func (p failingPinger) Ping(context.Context) error { return p.err }
+
+// Redis must be named as Redis: blaming Dependency-Track sends the operator to
+// the wrong system. The address stays out of the body.
+func TestReadinessNamesRedis(t *testing.T) {
+	cfg, err := etc.GetConfig()
+	require.NoError(t, err)
+	redis := failingPinger{errors.New("dial tcp 10.0.0.1:6379: connection refused")}
+	h := NewAPIHandler(etc.BuildInfo{}, cfg, harbor.Scanner{}, &fakeEnqueuer{}, memory.NewStore(), etc.Ready(redis, nil))
+
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/probe/ready", nil))
+	assert.Equal(t, http.StatusServiceUnavailable, rr.Code)
+	assert.Equal(t, "redis is not available", strings.TrimSpace(rr.Body.String()))
+}
+
+// Readiness follows Dependency-Track as it breaks and recovers. Liveness must not:
+// a restart does not fix Dependency-Track.
+func TestReadinessFollowsDependencyTrack(t *testing.T) {
+	var status atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(int(status.Load()))
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg, err := etc.GetConfig()
+	require.NoError(t, err)
+	client := dtrack.NewClient(dtrack.Config{BaseURL: srv.URL, APIKey: "k", Timeout: 5 * time.Second})
+	h := NewAPIHandler(etc.BuildInfo{}, cfg, harbor.Scanner{}, &fakeEnqueuer{}, memory.NewStore(), etc.Ready(nil, client))
+	get := func(path string) (int, string) {
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, path, nil))
+		return rr.Code, strings.TrimSpace(rr.Body.String())
+	}
+	check := func(wantCode int, wantBody string) {
+		t.Helper()
+		code, body := get("/probe/ready")
+		assert.Equal(t, wantCode, code)
+		assert.Equal(t, wantBody, body)
+		code, _ = get("/probe/healthy")
+		assert.Equal(t, http.StatusOK, code, "liveness must stay green")
+	}
+
+	status.Store(http.StatusUnauthorized)
+	check(http.StatusServiceUnavailable, "Dependency-Track rejected the API key")
+	status.Store(http.StatusForbidden)
+	check(http.StatusServiceUnavailable, "Dependency-Track rejected the API key")
+	status.Store(http.StatusBadGateway)
+	check(http.StatusServiceUnavailable, "Dependency-Track is not available")
+	status.Store(http.StatusOK)
+	check(http.StatusOK, "")
+	srv.Close()
+	check(http.StatusServiceUnavailable, "Dependency-Track is not available")
 }

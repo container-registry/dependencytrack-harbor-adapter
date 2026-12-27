@@ -199,14 +199,7 @@ func run(ctx context.Context, info etc.BuildInfo) error {
 		return float64(n)
 	})
 
-	ready := func(rctx context.Context) error {
-		if pinger != nil {
-			return pinger.Ping(rctx)
-		}
-		return nil
-	}
-
-	apiHandler := v1.NewAPIHandler(info, config, scanner, enqueuer, store, ready)
+	apiHandler := v1.NewAPIHandler(info, config, scanner, enqueuer, store, etc.Ready(pinger, dtrackPinger))
 	apiServer, err := api.NewServer(config.API, apiHandler)
 	if err != nil {
 		return fmt.Errorf("new api server: %w", err)

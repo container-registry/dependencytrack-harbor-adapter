@@ -24,6 +24,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -53,6 +54,18 @@ const maxErrorBody = 4096
 // PUT /api/v1/project with an upload-scoped key is 403, while the same upload
 // without parentName is 200.
 const missingParentMarker = "parent project could not be found"
+
+// pingTimeout bounds a Ping. It runs at startup and on every readiness probe, so
+// the much longer upload timeout does not fit.
+const pingTimeout = 5 * time.Second
+
+// Ping wraps its failures in one of these. A key problem needs an operator; an
+// outage may pass by itself.
+var (
+	ErrAPIKeyRejected     = errors.New("Dependency-Track rejected the API key")
+	ErrNoUploadPermission = errors.New("the Dependency-Track API key lacks BOM_UPLOAD")
+	ErrUnavailable        = errors.New("Dependency-Track is not available")
+)
 
 // UploadRequest is one BOM upload.
 type UploadRequest struct {
@@ -94,11 +107,28 @@ type uploadResponse struct {
 	Token string `json:"token"`
 }
 
+// maxTeamBody bounds the team/self response. It lists every permission with its
+// description, so an administrator team does not fit in maxErrorBody.
+const maxTeamBody = 1 << 20
+
+// uploadPermission is what PUT /api/v1/bom requires.
+const uploadPermission = "BOM_UPLOAD"
+
+// teamSelf is the part of GET /api/v1/team/self that Ping reads. A key belongs to
+// one team and has exactly that team's permissions.
+type teamSelf struct {
+	Permissions []struct {
+		Name string `json:"name"`
+	} `json:"permissions"`
+}
+
 // Client uploads BOMs to Dependency-Track.
 type Client interface {
 	// Upload submits a CycloneDX document, creating the project if needed.
 	Upload(ctx context.Context, req UploadRequest) error
-	// Ping reports whether Dependency-Track is reachable and the API key works.
+	// Ping reports whether Dependency-Track is reachable and the API key may
+	// upload. It fails with ErrAPIKeyRejected, ErrNoUploadPermission or
+	// ErrUnavailable.
 	Ping(ctx context.Context) error
 }
 
@@ -191,14 +221,46 @@ func (c *client) submit(ctx context.Context, req UploadRequest) (string, error) 
 
 func (c *client) Ping(ctx context.Context) error {
 	// /api/version is unauthenticated, which would make it a liveness check
-	// only. This one requires a valid key, so a bad or unprivileged API key
-	// fails readiness at startup instead of on the first scan.
+	// only. This one requires a valid key, so a bad API key fails readiness
+	// instead of the first scan.
+	ctx, cancel := context.WithTimeout(ctx, pingTimeout)
+	defer cancel()
 	resp, err := c.do(ctx, http.MethodGet, "/api/v1/team/self", nil)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	return checkStatus(resp)
+	if err := checkStatus(resp); err != nil {
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			return fmt.Errorf("%w: %w", ErrAPIKeyRejected, err)
+		}
+		return fmt.Errorf("%w: %w", ErrUnavailable, err)
+	}
+	return checkUploadPermission(resp.Body)
+}
+
+// checkUploadPermission leaves out the right to create projects: without it,
+// uploads to existing projects still work. An answer that names no permissions
+// proves nothing against the key, so it passes. Dependency-Track 4.x sends an
+// empty one when authentication is disabled.
+func checkUploadPermission(body io.Reader) error {
+	var team teamSelf
+	err := json.NewDecoder(io.LimitReader(body, maxTeamBody)).Decode(&team)
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("%w: reading the team of the API key: %w", ErrUnavailable, err)
+	}
+	if team.Permissions == nil {
+		return nil
+	}
+	for _, p := range team.Permissions {
+		if p.Name == uploadPermission {
+			return nil
+		}
+	}
+	return ErrNoUploadPermission
 }
 
 func (c *client) do(ctx context.Context, method, path string, body []byte) (*http.Response, error) {

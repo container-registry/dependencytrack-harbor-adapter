@@ -6,6 +6,7 @@ package v1
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/samber/lo"
 
+	"github.com/container-registry/dependencytrack-harbor-adapter/pkg/dtrack"
 	"github.com/container-registry/dependencytrack-harbor-adapter/pkg/etc"
 	"github.com/container-registry/dependencytrack-harbor-adapter/pkg/harbor"
 	"github.com/container-registry/dependencytrack-harbor-adapter/pkg/http/api"
@@ -39,7 +41,7 @@ const (
 	vcsURL = "https://github.com/container-registry/dependencytrack-harbor-adapter"
 )
 
-// ReadyFunc reports readiness (Redis reachable). 503 on error.
+// ReadyFunc reports readiness (Redis and Dependency-Track usable). 503 on error.
 type ReadyFunc func(ctx context.Context) error
 
 type requestHandler struct {
@@ -329,10 +331,26 @@ func (h *requestHandler) GetHealthy(res http.ResponseWriter, _ *http.Request) {
 func (h *requestHandler) GetReady(res http.ResponseWriter, req *http.Request) {
 	if h.ready != nil {
 		if err := h.ready(req.Context()); err != nil {
-			slog.Debug("Not ready", slog.String("err", err.Error()))
-			res.WriteHeader(http.StatusServiceUnavailable)
+			slog.Warn("Not ready", slog.String("err", err.Error()))
+			http.Error(res, notReadyReason(err), http.StatusServiceUnavailable)
 			return
 		}
 	}
 	res.WriteHeader(http.StatusOK)
+}
+
+// notReadyReason names the cause without the details. The probe needs no API key,
+// so internal addresses and upstream responses stay in the log.
+func notReadyReason(err error) string {
+	for _, reason := range []error{
+		etc.ErrRedisUnavailable,
+		dtrack.ErrAPIKeyRejected,
+		dtrack.ErrNoUploadPermission,
+		dtrack.ErrUnavailable,
+	} {
+		if errors.Is(err, reason) {
+			return reason.Error()
+		}
+	}
+	return "not ready"
 }
