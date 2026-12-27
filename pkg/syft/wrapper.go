@@ -23,8 +23,8 @@
 package syft
 
 import (
-	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,6 +32,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -131,7 +132,8 @@ func (w *wrapper) Generate(ctx context.Context, target Target, jobDir string) (D
 		"registry:" + target.Ref,
 		"-o", spdxFormat + "=" + spdxPath,
 		"-o", cycloneDXFormat + "=" + cdxPath,
-		"-q",
+		// No -q: it also hides the error text, and the reason for a failed pull
+		// would be lost.
 	}
 	if w.cfg.Platform != "" {
 		args = append(args, "--platform", w.cfg.Platform)
@@ -165,7 +167,7 @@ func (w *wrapper) Convert(ctx context.Context, spdx json.RawMessage, jobDir stri
 
 	// No Target: conversion reads a local file and must never touch the network,
 	// so it gets no credentials.
-	if _, err := w.run(ctx, nil, "convert", inPath, "-o", cycloneDXFormat+"="+outPath, "-q"); err != nil {
+	if _, err := w.run(ctx, nil, "convert", inPath, "-o", cycloneDXFormat+"="+outPath); err != nil {
 		return nil, err
 	}
 	return readJSONFile(outPath)
@@ -175,19 +177,15 @@ func (w *wrapper) run(ctx context.Context, target *Target, args ...string) (stri
 	cmd := exec.CommandContext(ctx, w.cfg.Binary, args...)
 	cmd.Env = w.childEnv(target)
 
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
 	started := time.Now()
-	err := cmd.Run()
+	stdout, err := cmd.Output()
 	slog.Debug("syft finished",
 		slog.String("args", strings.Join(args, " ")),
 		slog.Duration("took", time.Since(started)),
 		slog.Bool("ok", err == nil))
 
 	if err == nil {
-		return stdout.String(), nil
+		return string(stdout), nil
 	}
 
 	// The deadline check comes first: an exec.ExitError from a killed process
@@ -197,9 +195,17 @@ func (w *wrapper) run(ctx context.Context, target *Target, args ...string) (stri
 		return "", &Error{Category: CategoryTimeout, Cause: fmt.Errorf("syft timed out: %w", ctxErr)}
 	}
 
+	// Output keeps only the first and last 32 KiB of stderr. syft copies the
+	// registry's answer into its errors, so the size is not ours to trust.
+	var stderr string
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		stderr = string(exitErr.Stderr)
+	}
 	return "", &Error{
-		Category: classify(stderr.String()),
-		Cause:    fmt.Errorf("running syft: %w: %s", err, truncate(stderr.String())),
+		Category: classify(stderr),
+		// Redact before truncating: a secret cut in half would not match.
+		Cause: fmt.Errorf("running syft: %w: %s", err, truncate(redact(stderr, target))),
 	}
 }
 
@@ -261,6 +267,29 @@ func readJSONFile(path string) (json.RawMessage, error) {
 		return nil, &Error{Category: CategoryAdapter, Cause: fmt.Errorf("%s is not valid JSON", filepath.Base(path))}
 	}
 	return json.RawMessage(data), nil
+}
+
+const redacted = "REDACTED"
+
+var (
+	urlUserinfo = regexp.MustCompile(`://[^/\s"'@]+@`)
+	// Blob storage puts its signature in the query of a redirect URL.
+	urlQuery    = regexp.MustCompile(`(https?://[^\s"'?]+)\?[^\s"']+`)
+	bearerToken = regexp.MustCompile(`(?i)\b(bearer\s+)[a-z0-9._~+/=-]{16,}`)
+)
+
+// redact removes credentials from syft's stderr. The text goes to the log, to
+// the job record and to Harbor's scan log. syft does not print the credentials
+// itself, but it repeats what the registry or a proxy answered, and that can
+// contain the request's Authorization header or a signed URL.
+func redact(s string, target *Target) string {
+	if target != nil && target.Password != "" {
+		basic := base64.StdEncoding.EncodeToString([]byte(target.Username + ":" + target.Password))
+		s = strings.NewReplacer(basic, redacted, target.Password, redacted).Replace(s)
+	}
+	s = urlUserinfo.ReplaceAllString(s, "://"+redacted+"@")
+	s = urlQuery.ReplaceAllString(s, "${1}?"+redacted)
+	return bearerToken.ReplaceAllString(s, "${1}"+redacted)
 }
 
 // truncate bounds stderr copied into an error. The whole message is persisted as
