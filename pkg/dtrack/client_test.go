@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -112,6 +114,34 @@ func TestPingRejectsABadAPIKey(t *testing.T) {
 	err := client.Ping(context.Background())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "401")
+}
+
+// The bodies follow TeamSelfResponse in Dependency-Track 4.14.8 and 5.0.4. An
+// instance with authentication disabled (4.x) answers 200 without a body.
+func TestPingChecksTheUploadPermission(t *testing.T) {
+	const team = `{"uuid":"7b1c4c5e-7c5b-4d0e-9f0a-3f8f4b0f3a11","name":"adapter","permissions":[%s]}`
+	upload := `{"name":"BOM_UPLOAD","description":"Allows the ability to upload CycloneDX Software Bill of Materials (SBOM)"}`
+	view := `{"name":"VIEW_PORTFOLIO","description":"` + strings.Repeat("x", 2*maxErrorBody) + `"}`
+
+	cases := []struct {
+		name string
+		body string
+		want error
+	}{
+		{"with BOM_UPLOAD", fmt.Sprintf(team, view+","+upload), nil},
+		{"other permissions only", fmt.Sprintf(team, view), ErrNoUploadPermission},
+		{"no permissions", fmt.Sprintf(team, ""), ErrNoUploadPermission},
+		{"authentication disabled", "", nil},
+		{"not Dependency-Track", "<html></html>", ErrUnavailable},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client, _ := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(tc.body))
+			})
+			require.ErrorIs(t, client.Ping(context.Background()), tc.want)
+		})
+	}
 }
 
 func TestPingUsesAnAuthenticatedEndpoint(t *testing.T) {

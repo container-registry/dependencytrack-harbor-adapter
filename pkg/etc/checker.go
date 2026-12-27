@@ -3,6 +3,7 @@ package etc
 import (
 	"context"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -21,6 +22,9 @@ type Versioner interface {
 type Pinger interface {
 	Ping(ctx context.Context) error
 }
+
+// ErrRedisUnavailable is the readiness failure for Redis.
+var ErrRedisUnavailable = errors.New("redis is not available")
 
 // Check fails fast on an unusable environment: work dir must be writable, the
 // syft binary must be exec-able (captures its version once), and Redis must be
@@ -108,7 +112,7 @@ func Ready(redis, dtrack Pinger) func(ctx context.Context) error {
 	return func(ctx context.Context) error {
 		if redis != nil {
 			if err := redis.Ping(ctx); err != nil {
-				return fmt.Errorf("redis not reachable: %w", err)
+				return fmt.Errorf("%w: %w", ErrRedisUnavailable, err)
 			}
 		}
 		if dtrack != nil {

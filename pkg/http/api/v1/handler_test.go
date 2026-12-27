@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -325,6 +326,24 @@ func TestProbes(t *testing.T) {
 		h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, path, nil))
 		assert.Equal(t, http.StatusOK, rr.Code, path)
 	}
+}
+
+type failingPinger struct{ err error }
+
+func (p failingPinger) Ping(context.Context) error { return p.err }
+
+// Redis must be named as Redis: blaming Dependency-Track sends the operator to
+// the wrong system. The address stays out of the body.
+func TestReadinessNamesRedis(t *testing.T) {
+	cfg, err := etc.GetConfig()
+	require.NoError(t, err)
+	redis := failingPinger{errors.New("dial tcp 10.0.0.1:6379: connection refused")}
+	h := NewAPIHandler(etc.BuildInfo{}, cfg, harbor.Scanner{}, &fakeEnqueuer{}, memory.NewStore(), etc.Ready(redis, nil))
+
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/probe/ready", nil))
+	assert.Equal(t, http.StatusServiceUnavailable, rr.Code)
+	assert.Equal(t, "redis is not available", strings.TrimSpace(rr.Body.String()))
 }
 
 // Readiness follows Dependency-Track as it breaks and recovers. Liveness must not:

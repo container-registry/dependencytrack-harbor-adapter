@@ -149,9 +149,11 @@ Dependency-Track portfolio silently stops being updated**, so that counter is th
 one to alert on. Set `SCANNER_DTRACK_FAIL_SCAN_ON_UPLOAD_ERROR=true` where a
 visible failed scan is preferable to a silent gap.
 
-The adapter also starts when Dependency-Track is down or rejects the API key.
-`GET /probe/ready` then answers 503 and names the cause, until Dependency-Track
-answers and accepts the key. `GET /probe/healthy` stays 200. On Kubernetes a pod
+The adapter also starts when Dependency-Track is down, rejects the API key, or
+the key lacks `BOM_UPLOAD`. `GET /probe/ready` then answers 503 and names the
+cause, until the problem is fixed. It does the same when Redis is down. A key
+without the right to create projects still passes, because uploads to existing
+projects work. `GET /probe/healthy` stays 200. On Kubernetes a pod
 that is not ready gets no traffic, so Harbor cannot start scans or fetch reports
 during a Dependency-Track outage.
 

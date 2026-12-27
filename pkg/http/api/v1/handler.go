@@ -342,7 +342,12 @@ func (h *requestHandler) GetReady(res http.ResponseWriter, req *http.Request) {
 // notReadyReason names the cause without the details. The probe needs no API key,
 // so internal addresses and upstream responses stay in the log.
 func notReadyReason(err error) string {
-	for _, reason := range []error{dtrack.ErrAPIKeyRejected, dtrack.ErrUnavailable} {
+	for _, reason := range []error{
+		etc.ErrRedisUnavailable,
+		dtrack.ErrAPIKeyRejected,
+		dtrack.ErrNoUploadPermission,
+		dtrack.ErrUnavailable,
+	} {
 		if errors.Is(err, reason) {
 			return reason.Error()
 		}
