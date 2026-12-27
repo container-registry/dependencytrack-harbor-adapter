@@ -58,6 +58,9 @@ func (s *store) UpdateStatus(_ context.Context, scanJobKey job.ScanJobKey, newSt
 	if !ok {
 		return xerrors.Errorf("scan job (%s): %w", key, persistence.ErrJobNotFound)
 	}
+	if j.Status == job.Finished {
+		return nil
+	}
 	j.Status = newStatus
 	if len(errorMsg) > 0 {
 		j.Error = errorMsg[0]

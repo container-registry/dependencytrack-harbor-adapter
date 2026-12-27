@@ -103,11 +103,18 @@ func (w *worker) Start(ctx context.Context) {
 // adapter instance (the shipped deployment) anything found here is an orphan by
 // definition. With several replicas this can requeue a job another replica is
 // still scanning, and since its lock is released too, both may scan it at the
-// same time. The terminal store writes are idempotent, so the cost is a
-// duplicate scan, never a wrong result.
+// same time. The store keeps a finished record when the duplicate fails later,
+// but a duplicate that fails first shows Failed until the other scan finishes.
+//
+// Nothing moves unless every lock is released: a payload requeued with its lock
+// is skipped and acknowledged, while a parked one waits for the next Start.
 func (w *worker) requeueOrphans(ctx context.Context) {
 	src, dst := redisProcessingList(w.namespace), redisJobList(w.namespace)
-	w.releaseOrphanLocks(ctx, src)
+	if err := w.releaseOrphanLocks(ctx, src); err != nil {
+		slog.Error("In-flight scan jobs from a previous run stay parked until the next start",
+			slog.String("err", err.Error()))
+		return
+	}
 	moved := 0
 	for {
 		// RIGHT->LEFT preserves FIFO order: the tail of the processing list lands
@@ -133,12 +140,10 @@ func (w *worker) requeueOrphans(ctx context.Context) {
 // next worker skip the requeued job and acknowledge it, which loses the job. This
 // runs before the payloads move, so a crash in between leaves them on the
 // processing list for the next Start.
-func (w *worker) releaseOrphanLocks(ctx context.Context, processingList string) {
+func (w *worker) releaseOrphanLocks(ctx context.Context, processingList string) error {
 	payloads, err := w.rdb.LRange(ctx, processingList, 0, -1).Result()
 	if err != nil {
-		slog.Error("Failed to list in-flight scan jobs from a previous run",
-			slog.String("err", err.Error()))
-		return
+		return xerrors.Errorf("listing in-flight scan jobs: %w", err)
 	}
 	for _, payload := range payloads {
 		var j Job
@@ -146,10 +151,10 @@ func (w *worker) releaseOrphanLocks(ctx context.Context, processingList string) 
 			continue // Never locked: scanArtifact rejects it before the lock.
 		}
 		if err := w.rdb.Del(ctx, redisLockKey(w.namespace, j.ID())).Err(); err != nil {
-			slog.Error("Failed to release the lock of an in-flight scan job from a previous run",
-				slog.String("scan_job_id", j.Key.ID), slog.String("err", err.Error()))
+			return xerrors.Errorf("releasing the lock of scan job %s: %w", j.Key.ID, err)
 		}
 	}
+	return nil
 }
 
 func (w *worker) Stop() {

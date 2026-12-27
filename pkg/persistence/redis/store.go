@@ -121,6 +121,9 @@ func (s *store) mutate(ctx context.Context, scanJobKey job.ScanJobKey, fn func(*
 
 func (s *store) UpdateStatus(ctx context.Context, scanJobKey job.ScanJobKey, newStatus job.ScanJobStatus, errorMsg ...string) error {
 	return s.mutate(ctx, scanJobKey, func(scanJob *job.ScanJob) (bool, error) {
+		if scanJob.Status == job.Finished {
+			return false, nil
+		}
 		scanJob.Status = newStatus
 		if len(errorMsg) > 0 {
 			scanJob.Error = errorMsg[0]
