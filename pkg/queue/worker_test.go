@@ -255,6 +255,38 @@ func TestInFlightJobSurvivesWorkerCrash(t *testing.T) {
 	}, 5*time.Second, 20*time.Millisecond, "completed jobs must be removed from the processing list")
 }
 
+// TestRequeuedJobRunsDespiteItsOldLock is the crash as it really happens: the
+// worker dies holding the job lock, so Redis has both the parked payload and the
+// lock when the next Start runs. A requeue that keeps the lock gets the job
+// skipped as a duplicate and acknowledged, and Harbor polls a Pending record
+// until its TTL.
+func TestRequeuedJobRunsDespiteItsOldLock(t *testing.T) {
+	_, rdb := newTestRedis(t)
+	const ns = "test.ns"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	j := Job{Name: scanArtifactJobName, Key: job.ScanJobKey{ID: "crashed-job", MIMEType: api.MimeTypeSecuritySBOMReport, MediaType: api.MediaTypeSPDX}, Args: Args{ScanRequest: &harbor.ScanRequest{}}}
+	payload, err := json.Marshal(j)
+	require.NoError(t, err)
+	require.NoError(t, rdb.RPush(ctx, redisProcessingList(ns), payload).Err())
+	require.NoError(t, rdb.SetNX(ctx, redisLockKey(ns, j.ID()), "", time.Hour).Err())
+	// A lock with no parked payload is not an orphan and must be left alone.
+	otherLock := redisLockKey(ns, "other-job")
+	require.NoError(t, rdb.SetNX(ctx, otherLock, "", time.Hour).Err())
+
+	ctrl := &countingController{}
+	w := NewWorker(etc.JobQueue{Namespace: ns, WorkerConcurrency: 1}, time.Minute, rdb, ctrl)
+	w.Start(ctx)
+	t.Cleanup(w.Stop)
+
+	require.Eventually(t, func() bool { return ctrl.count() == 1 }, 5*time.Second, 20*time.Millisecond,
+		"a requeued job must run even though the crashed worker left its lock behind")
+	held, err := rdb.Exists(ctx, otherLock).Result()
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, held, "only locks of requeued jobs may be released")
+}
+
 // noopStore satisfies persistence.Store for the enqueue path; these tests care
 // only about the queue transport, not the store.
 type noopStore struct{}
