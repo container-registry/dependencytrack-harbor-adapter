@@ -1,119 +1,159 @@
 # Integrating dependencytrack-harbor-adapter with Harbor
 
-This adapter implements the Harbor Pluggable Scanner Adapter API v1. It wraps the
-[syft](https://github.com/anchore/syft) SBOM CLI and advertises exactly one
-capability: **`sbom`**.
+The adapter implements the Harbor Pluggable Scanner Adapter API v1. For each scan
+it runs [syft](https://github.com/anchore/syft), returns an SPDX 2.3 SBOM to
+Harbor and uploads a CycloneDX 1.6 SBOM to Dependency-Track.
 
-## READ THIS FIRST: this scanner has NO vulnerability capability
+## Limits to know before you start
 
-syft generates SBOMs. It does **not** detect vulnerabilities. This adapter therefore
-advertises only the `sbom` capability and **rejects vulnerability scan requests with HTTP
-422** (`pkg/http/api/v1/handler.go`).
+**One scanner per project.** Harbor uses one scanner for each project. If you
+choose this adapter for a project, it replaces Trivy there:
 
-Consequences you must plan for:
+- Vulnerabilities show as "Not Scanned". They come back when you switch the
+  project to Trivy again.
+- Scan on push runs no vulnerability scan. SBOM on push works.
+- A vulnerability scan started by hand fails with HTTP 500 in Harbor. The adapter
+  has only the `sbom` capability and answers a vulnerability request with 422.
 
-- **Complement, do not replace.** Register this adapter *alongside* a real vulnerability
-  scanner (e.g. Trivy). If you remove or replace your vulnerability scanner with this one,
-  the project loses vulnerability scanning entirely. There is no CVE detection here.
-- In Harbor, an SBOM scan is triggered separately from a vulnerability scan
-  (`{"scan_type":"sbom"}`). A project can have one vulnerability scanner and use this
-  adapter for SBOM generation.
-- The adapter never reports severities, CVEs, or a vulnerability summary. Harbor's
-  vulnerability views stay empty unless a separate vulnerability scanner is configured.
+**Nothing comes back from Dependency-Track.** The adapter sends SBOMs one way.
+Harbor shows no findings, no policy result and no link from Dependency-Track.
 
-## What the adapter advertises (`GET /api/v1/metadata`)
+**A scan can lose data.**
 
-- Capability `type: sbom`
-- Consumes:
-  - `application/vnd.docker.distribution.manifest.v2+json`
-  - `application/vnd.oci.image.manifest.v1+json`
-- Produces: `application/vnd.security.sbom.report+json; version=1.0`
-- `sbom_media_types: ["application/spdx+json"]` (Harbor core hardcodes SPDX; no CycloneDX)
-- `properties["harbor.scanner-adapter/registry-authorization-type"] = "Basic"`
-- The adapter's own version is in `properties["org.label-schema.version"]`. The syft
-  CLI version is reported in `scanner.version` (exec'd from `syft --version` at startup).
+- A failed upload is not tried again later. By default the Harbor scan is still
+  green, and only the adapter log and a metric show the failure. The next scan of
+  the image uploads again.
+- Harbor deletes the old SBOM of an image before it starts a new SBOM scan. If the
+  new scan fails, the image has no SBOM.
+- If the adapter is killed during a scan and starts again within seconds, the scan
+  is not run again. Harbor keeps showing Running until the job record expires
+  (`SCANNER_STORE_REDIS_SCAN_JOB_TTL`, 1 hour by default). You can stop the scan in
+  Harbor and start a new one.
 
-## Registering the scanner
+## What the adapter tells Harbor
 
-Register it as an **additional, non-default** scanner (so it does not displace your
-vulnerability scanner):
+`GET /api/v1/metadata` reports:
+
+- Scanner name `Dependency-Track`. The scanner version is the syft version, which
+  the adapter reads from `syft version` at startup.
+- One capability, `sbom`.
+- Consumes `application/vnd.docker.distribution.manifest.v2+json` and
+  `application/vnd.oci.image.manifest.v1+json`. Image indexes are not in the list,
+  so Harbor sends one scan per platform image.
+- Produces `application/vnd.security.sbom.report+json; version=1.0` with
+  `sbom_media_types: ["application/spdx+json"]`.
+- `harbor.scanner-adapter/registry-authorization-type: Basic`. The adapter accepts
+  Basic credentials or none for the registry, and rejects anything else with 422.
+- The adapter version in `org.label-schema.version`, and the Dependency-Track URL
+  in `env.SCANNER_DTRACK_URL`. The Dependency-Track key is not reported.
+
+## Prepare Dependency-Track
+
+1. Create a team with the permissions `BOM_UPLOAD` and `PROJECT_CREATION_UPLOAD`,
+   and create an API key for it. With `BOM_UPLOAD` alone the adapter starts, but
+   uploads for new repositories fail with 401.
+2. Set `SCANNER_DTRACK_URL` to the root of the API server and
+   `SCANNER_DTRACK_API_KEY` to the key. Set both or neither. With neither, the
+   adapter only returns SBOMs to Harbor.
+3. To see repositories grouped by Harbor project, create a project in
+   Dependency-Track with the name of the Harbor project and no version. The adapter
+   never creates this parent.
+
+If the parent does not exist:
+
+- Dependency-Track 5.2.3: the upload is sent again without the parent and lands at
+  the top level. It stays there when you create the parent later.
+- Dependency-Track 4.14.8: the upload of a new repository fails. Create the parent
+  first, or set `SCANNER_DTRACK_NEST_UNDER_HARBOR_PROJECT=false`.
+
+The adapter checks the URL and the key once at startup. If Dependency-Track is down
+or rejects the key, the adapter exits, so run it with a restart policy.
+
+In Dependency-Track the project name is the Harbor repository and the version is
+the image digest. Harbor sends no tag. An image for two platforms gives two
+versions, and nothing in them names the platform. Versions stay in
+Dependency-Track when the image is deleted in Harbor.
+
+A compose example with Dependency-Track is in
+[examples/dependency-track](../examples/dependency-track/README.md).
+
+## Register the adapter
 
 ```sh
 curl -sSf -X POST "https://<harbor-host>/api/v2.0/scanners" \
   -H "Content-Type: application/json" \
-  -u "<admin-user>:<admin-pass>" \
+  -u "<admin-user>:<admin-password>" \
   -d '{
-    "name": "syft",
-    "description": "syft SBOM generator (no vulnerability scanning)",
+    "name": "Dependency-Track",
+    "description": "SBOM to Dependency-Track",
     "url": "http://dependencytrack-adapter:8080",
-    "disabled": false,
-    "use_internal_addr": true
+    "auth": "APIKey",
+    "access_credential": "<value of SCANNER_API_AUTH_API_KEY>",
+    "use_internal_addr": true,
+    "disabled": false
   }'
 ```
 
-Notes:
+- `url` is the address at which Harbor reaches the adapter, for example the compose
+  service name or the Kubernetes Service name.
+- `auth` must be exactly `APIKey`. Harbor then sends `access_credential` in the
+  `X-ScannerAdapter-API-Key` header, which is the only header the adapter checks.
+  `Basic` and `Bearer` do not work here. Set `SCANNER_API_AUTH_API_KEY` on the
+  adapter to the same value.
+- `use_internal_addr: true` makes Harbor send its internal registry address. The
+  adapter must be able to resolve and reach that address.
+- Do not make the adapter the system default scanner if projects should keep
+  Trivy.
 
-- `url` is the in-cluster / in-network address of the adapter. On the Harbor devenv this
-  is the compose service name (e.g. `http://dependencytrack-adapter:8080`); in Kubernetes it is
-  the Service DNS name.
-- If the adapter is protected with `SCANNER_API_AUTH_API_KEY`, tell Harbor to
-  authenticate **to the adapter** by registering with `"auth": "APIKey"` (the `-u`
-  admin credentials on the curl above authenticate you to Harbor and are unrelated):
+Then choose the scanner for a project in the Harbor UI (Project, Scanner), or with
+the API. The scanner id comes from `GET /api/v2.0/scanners`.
 
-  ```json
-  {
-    "name": "syft",
-    "url": "http://dependencytrack-adapter:8080",
-    "auth": "APIKey",
-    "access_credential": "<value of SCANNER_API_AUTH_API_KEY>"
-  }
-  ```
+```sh
+curl -sSf -X PUT "https://<harbor-host>/api/v2.0/projects/<project>/scanner" \
+  -H "Content-Type: application/json" \
+  -u "<user>:<password>" \
+  -d '{"uuid": "<scanner-id>"}'
+```
 
-  With `auth: "APIKey"` Harbor sends every adapter request with the header
-  `X-ScannerAdapter-API-Key: <access_credential>`
-  (harbor `src/pkg/scan/rest/auth/auth.go`), which is exactly what the adapter's
-  `requireAPIKey` middleware validates. Do not use `"auth": "Basic"`/`"Bearer"`
-  here — those set an `Authorization` header the adapter does not read.
-- Do **not** set this scanner as the project/system default if that would remove a
-  vulnerability scanner from the default slot.
-
-Bind it to a project (Harbor UI: Project -> Scanner -> select `syft`), or via the API.
-
-## Triggering an SBOM scan
+## Start an SBOM scan
 
 ```sh
 curl -sSf -X POST \
   "https://<harbor-host>/api/v2.0/projects/<project>/repositories/<repo>/artifacts/<ref>/scan" \
-  -u "<user>:<pass>" \
   -H "Content-Type: application/json" \
-  -d '{"scan_type":"sbom"}'
+  -u "<user>:<password>" \
+  -d '{"scan_type": "sbom"}'
 ```
 
-Harbor then calls the adapter's `POST /api/v1/scan`, polls
-`GET /api/v1/scan/{id}/report` (302 + `Refresh-After` until ready, then 200), and pushes
-the resulting SPDX document as an `sbom.harbor` accessory. Download it via the artifact's
-`additions/sbom` endpoint or the SBOM tab in the UI.
+Harbor calls `POST /api/v1/scan` on the adapter and polls
+`GET /api/v1/scan/{id}/report`. The adapter answers 302 with `Refresh-After: 5`
+until the scan is done, then 200, or 500 if it failed. Harbor stores the SPDX
+document as an `sbom.harbor` accessory of the image.
 
-## How the artifact is pulled
+## How the image is read
 
-syft pulls it, via `--image <ref> --image-src remote`. The adapter passes the
-reference from the scan request, the transport flags below, and the Basic
-credentials (anonymous when the authorization header is empty). Credentials go
-through the environment as `WAYBILL_REGISTRY_<HOST>_USERNAME`/`_PASSWORD`, never
-through argv.
+The adapter first asks the registry for an SBOM that Harbor stored earlier. If it
+finds one, it converts that document and does not pull the image. In a scan started
+by Harbor this does not happen, because Harbor deletes the old SBOM first.
 
-**Plain-HTTP registries.** A `registry.url` with an `http://` scheme is treated as
-insecure automatically and becomes `--insecure-registry <host:port>`. This is why
-`use_internal_addr: true` works against the Harbor devenv's `http://core:8080`.
+Otherwise it runs `syft scan registry:<ref>`, which pulls the image and writes both
+documents. The credentials from Harbor's request go to syft in the environment
+variables `SYFT_REGISTRY_AUTH_AUTHORITY`, `SYFT_REGISTRY_AUTH_USERNAME` and
+`SYFT_REGISTRY_AUTH_PASSWORD`, not on the command line. syft does not inherit the
+adapter's environment, so it does not see the Dependency-Track key or the Redis
+URL. Its update check is switched off.
 
-**Private-CA registries.** Set `SCANNER_SYFT_REGISTRY_CA_CERTS` to a
-comma-separated list of PEM bundle paths mounted into the container; each becomes a
-`--registry-ca-cert`. Every path is stat'd at startup, so a wrong path fails the
-deployment rather than every scan. Example (K8s):
+**HTTP registries.** If the registry URL in the scan request starts with
+`http://`, the adapter sets `SYFT_REGISTRY_INSECURE_USE_HTTP=true` for that scan.
+There is nothing to configure.
+
+**Private CA.** Set `SCANNER_SYFT_REGISTRY_CA_CERT` to one PEM file. The file may
+hold several certificates. A directory does not work. The adapter reads the file at
+startup and exits if it has no usable certificate. In Kubernetes:
 
 ```yaml
 env:
-  - name: SCANNER_SYFT_REGISTRY_CA_CERTS
+  - name: SCANNER_SYFT_REGISTRY_CA_CERT
     value: /etc/syft/ca/harbor-ca.pem
 volumeMounts:
   - name: registry-ca
@@ -121,161 +161,104 @@ volumeMounts:
     readOnly: true
 ```
 
-`SCANNER_SYFT_INSECURE_TLS_SKIP_VERIFY=true` disables chain, hostname and expiry
-verification for every pull. It logs a WARN at startup and is for dev/CI against
-self-signed certs only — prefer the CA bundle in production.
+The setting covers the pull and the size check. The lookup of a stored SBOM does
+not use it. With a private CA that lookup fails and the image is pulled.
 
-Known registry-pull errors are classified from syft's stderr as
-`RegistryPullAuth` (the registry rejected the credentials),
-`RegistryPullTransport` (TLS or scheme mismatch — usually a missing
-`--insecure-registry` or CA bundle), or `RegistryPull` (other registry
-responses). The classification is heuristic — it matches syft's own m182
-message strings — so a pull failure syft reports differently (network/DNS
-errors, for example) can surface as `SyftExec`. Treat the first two as
-configuration signals; do not assume every pull failure gets one of these
-labels.
+`SCANNER_SYFT_INSECURE_TLS_SKIP_VERIFY=true` switches off certificate checks for
+the registry. It is for development only and logs a warning at startup.
 
-**Egress.** syft runs with `--offline`: it makes no outbound enrichment calls
-(deps.dev, ClearlyDefined). See `docs/spike-m1.md` for why the flag, not the
-`WAYBILL_OFFLINE` env var, is the real egress control. `--offline` does not affect
-the registry pull.
+**Time limit.** One job, from the lookup to the upload, may take
+`SCANNER_SYFT_TIMEOUT` plus 30 seconds. The default is 5 minutes and 30 seconds. One
+request to Dependency-Track may take `SCANNER_DTRACK_TIMEOUT`, 60 seconds by
+default, inside that limit.
 
-**Disk.** syft writes its layer scratch and blob cache under the per-job work
-dir (`SCANNER_SYFT_WORK_DIR`), which the adapter deletes when the job ends and
-sweeps at startup. That directory is the bound on a scan's disk use, so give it a
-sized mount: `emptyDir.sizeLimit` in K8s, `tmpfs: - /home/scanner:size=...` in
-compose. Note disk is not the binding constraint — memory is; see "Memory sizing"
-below, and `SCANNER_SYFT_MAX_IMAGE_SIZE`, which rejects an oversize artifact up
-front rather than letting it fill the mount.
+**Disk.** Each job gets its own directory under `SCANNER_SYFT_WORK_DIR`. The adapter
+deletes it after the job, and removes leftovers at startup. Put it on disk with a
+size limit, for example an `emptyDir` with `sizeLimit`. A tmpfs counts against the
+memory limit.
+
+## When a scan or an upload fails
+
+- By default a failed upload does not fail the scan. Set
+  `SCANNER_DTRACK_FAIL_SCAN_ON_UPLOAD_ERROR=true` to fail it. The reason is then in
+  the Harbor scan log.
+- An image over `SCANNER_SYFT_MAX_IMAGE_SIZE` fails before the pull, with the size
+  and the limit in the Harbor scan log.
+- A failed pull often shows only `[SyftExec] running syft: exit status 1`. The
+  adapter runs syft with `-q`, and syft then prints no reason. We saw this for a
+  missing digest and for a refused connection. To see the reason, run
+  `syft scan registry:<ref>` by hand from the same network. The categories
+  `RegistryPullAuth`, `RegistryPullTransport` and `RegistryPull` depend on that
+  missing text, so do not build alerts on them.
+- `the configured scanner Dependency-Track does not support scanning artifact with
+  mime type ...` in Harbor can mean that the adapter is not running. Check its log.
+  After it is back, Harbor can refuse scans for up to 30 seconds more.
 
 ## Observing it
 
-Scrape `GET /metrics`. The series and their meaning are in the README; the two
-that answer most integration questions:
+`GET /metrics` is on by default (`SCANNER_API_SERVER_METRICS_ENABLED`). The full
+list is in the [README](../README.md#metrics). Watch these:
 
-- `harbor_scanner_syft_scans_total{outcome="failure",category=...}` separates a
-  broken scanner from a broken registration. A `category` of `RegistryPullAuth` or
-  `RegistryPullTransport` is a problem with the scanner registration or the
-  registry transport, not with syft.
-- `harbor_scanner_syft_queue_wait_seconds` against
-  `harbor_scanner_syft_scan_duration_seconds`. If the wait rather than the
-  scan is what makes reports late, the worker pool is undersized: add replicas
-  or raise `SCANNER_JOB_QUEUE_WORKER_CONCURRENCY` (see the memory sizing rule
-  below first), not the scan timeout.
-- `harbor_scanner_syft_scans_total{category="Expired"}` above zero is the hard
-  capacity signal: jobs are waiting longer than
-  `SCANNER_STORE_REDIS_SCAN_JOB_TTL`, so their records expire before a worker
-  reaches them and Harbor's poll 404s.
+- `harbor_scanner_dependencytrack_bom_upload_failures_total`: uploads that did not
+  reach Dependency-Track. With the default settings Harbor does not show them.
+- `harbor_scanner_dependencytrack_scans_total{outcome="failure"}`: failed scans, by
+  `category`.
+- `harbor_scanner_dependencytrack_scans_total{category="Expired"}`: jobs that waited
+  in the queue longer than their record lived.
+- `harbor_scanner_dependencytrack_queue_wait_seconds`: if this grows, add replicas.
+- `harbor_scanner_dependencytrack_image_probe_failures_total`: scans that ran
+  without the size check.
+
+`GET /probe/healthy` always answers 200 while the process serves HTTP.
+`GET /probe/ready` checks Redis. It does not check Dependency-Track.
 
 ### How long Harbor will actually wait
 
-Harbor polls the report endpoint every `Refresh-After` seconds and, contrary to a
-common reading of its source, does **not** give up after 30 minutes.
-`src/pkg/scan/job.go` places `case <-time.After(checkTimeout)` *inside* the
-`for { select {...} }`, so a fresh 30-minute timer is created on every iteration
-and is discarded on the next 302. (Compare `src/pkg/p2p/preheat/job.go`, which
-starts its timer outside the loop and is a real overall timeout.) The 30 minutes
-therefore bound the gap between responses, not the total wait, and there is no
-jobservice-level cap on a scan job either.
+Harbor's scan job has a 30 minute timer, but it starts again after every answer
+from the adapter (`src/pkg/scan/job.go`). It limits the gap between two answers, not
+the whole wait.
 
-So the effective deadline on a queued job is **this adapter's**
-`SCANNER_STORE_REDIS_SCAN_JOB_TTL` (default 1h). Once it elapses the record is
-gone, the report GET 404s, and Harbor fails the scan. The invariant to hold is:
+The limit that counts is `SCANNER_STORE_REDIS_SCAN_JOB_TTL`, 1 hour by default. It
+starts when the job is queued and starts again at each status change. When the
+record expires, the adapter answers 404 and the scan fails. Set it higher than the
+longest wait in the queue, and higher than the job time limit above.
 
-```
-ScanJobTTL  >  worst-case queue wait  +  worst-case scan duration
-```
-
-A job that expires while queued is detected on its first status write, before the
-registry pull, so an overloaded adapter does not spend egress and CPU producing
-reports with nowhere to go. It is counted as `category="Expired"` rather than as
-an adapter or scanner failure.
-
-Note `Refresh-After` is parsed with `strconv.ParseInt(v, 10, 8)`
-(`src/pkg/scan/rest/v1/client.go`), so a value above 127 fails to parse and Harbor
-silently falls back to 5 seconds.
+Harbor reads `Refresh-After` as an 8-bit number, so a value over 127 is ignored and
+Harbor uses its own default.
 
 ### Memory sizing
 
-Measured on the devenv (arm64, one scan at a time, disk-backed work dir):
+syft uses more memory for larger images. If the container runs out of memory, all
+scans in it stop, not only the large one. `SCANNER_SYFT_MAX_IMAGE_SIZE` refuses an
+image above the given compressed size before the pull. The default is 1 GiB
+(`1073741824`), and `0` switches it off.
 
-| Image | Compressed | Limit | Result | Peak RSS | Duration |
-|---|---|---|---|---|---|
-| `alpine:3.20` | 4 MB | 2Gi | 200, 16 packages | 41 MiB | 3s |
-| `golang:1.24` | 316 MB | **1Gi** | **OOMKilled**, 500 | 883 MiB (ceiling) | 6s |
-| `golang:1.24` | 316 MB | 2Gi | 200, 1355 packages | 1.32 GiB | 40s |
-| `golang:1.24` | 316 MB | 4Gi | 200, 1355 packages | 1.28 GiB | 37s |
-| `node:22` | 400 MB | **2Gi** | **OOMKilled**, 500 | 1.57 GiB (ceiling) | 22s |
-| `node:22` | 400 MB | 3Gi | 200, 1809 packages | 1.65 GiB | 55s |
-| `node:22` | 400 MB | 4Gi | 200, 1809 packages | 1.75 GiB | 55s |
-| `nvidia/cuda:12.6.3-devel` | 3.7 GB | **4Gi** | **OOMKilled**, 500 | 3.68 GiB (ceiling) | 16s |
-| `nvidia/cuda:12.6.3-devel` | 3.7 GB | **7Gi** | **OOMKilled**, 500 | 6.94 GiB (ceiling) | 30s |
+What we measured with syft 1.51.0, one scan at a time:
 
-syft holds layer content in memory while pulling, so peak tracks image size at
-**~4.7x** the compressed bytes (4.49x for golang, 4.68x for node at its highest observed peak) and is not
-bounded by anything. The successful rows settle at a fixed peak whatever headroom
-they are given; the killed rows consume every byte available, which puts the cuda
-requirement above 7 GiB (~15 GiB by the ratio, untestable on a 7.7 GiB Docker VM).
+| Image | Compressed size | Peak memory of the adapter |
+|---|---|---|
+| small Alpine image | 6.9 MB | 256 MB |
+| `haskell:9` | 826 MB | 806 MB |
 
-Note `node:22` at 400 MB is an ordinary image, not a pathological one, and it
-OOM-kills a 2Gi container. Size the limit from the ratio, not from intuition:
+This is one large image, and others can need more. The text of the size error
+estimates 4.7 times the compressed size. That number is from before the adapter
+used syft, and it did not match this measurement.
 
-```
-memory limit  >=  4.7  ×  SCANNER_SYFT_MAX_IMAGE_SIZE  ×  SCANNER_JOB_QUEUE_WORKER_CONCURRENCY   (plus headroom)
-```
+- Change the size cap and the container memory limit together.
+- Keep `SCANNER_JOB_QUEUE_WORKER_CONCURRENCY` at `1` and add replicas instead. Each
+  scan that runs at the same time needs its own memory.
+- The size check reads only the manifest. If it fails, the scan still runs, and
+  `image_probe_failures_total` goes up.
 
-The shipped deployment pairs a **512 MiB** cap with a **4Gi** limit: 512 MiB ×
-4.7 = 2.35 GiB peak, leaving 1.65 GiB spare. **Move the two together** — raising
-the cap alone just moves the OOM back by one artifact, and raising the limit alone
-wastes it.
+## What is stored in Redis
 
-1. **`SCANNER_JOB_QUEUE_WORKER_CONCURRENCY` stays at `1`.** Raising it multiplies
-   the requirement. Scale with replicas, which spread memory across pods.
-2. **The pre-pull size cap is what keeps an arbitrary image from OOM-killing the
-   pod.** `SCANNER_SYFT_MAX_IMAGE_SIZE` (default 512 MiB, `0` disables)
-   rejects an artifact whose compressed layers exceed it, before the pull
-   allocates anything. Without it the kill lands on the container rather than on
-   the one scan, so one oversized image takes every in-flight scan down with it.
+Each job has one record, compressed with gzip, with the SBOM in it once the scan is
+done. It lives for `SCANNER_STORE_REDIS_SCAN_JOB_TTL`. A record may not be larger
+than 64 MiB before compression.
 
-   Verified on the devenv at a 2Gi limit: `nvidia/cuda:12.6.3-devel` (3.7 GB)
-   returns HTTP 500 with `OOMKilled=false` and the container survives, while
-   `golang:1.24` (316 MB) still scans normally.
+A queued job holds the whole scan request, with the registry credential Harbor
+sent. Keep this Redis private to the adapter or protect it with a password, and do
+not share it with tenants you do not trust.
 
-   ```
-   artifact core:8080/library/x@sha256:... is 3710564885 compressed bytes, over the
-   536870912 limit; scanning it needs roughly 14842259540 bytes of memory
-   (raise SCANNER_SYFT_MAX_IMAGE_SIZE and the container memory limit together)
-   ```
-
-   The check reads the manifest only, not blobs. For a multi-platform index it
-   uses the largest single platform, since syft pulls one. A probe that
-   cannot answer does **not** block the scan: it reaches the same registry over
-   the same credentials as the pull, so making every scan depend on it would
-   trade a rare OOM for a common outage. Those gaps are counted in
-   `harbor_scanner_syft_image_probe_failures_total` — alert on it, because a
-   silently unguarded scanner is worse than no guard.
-
-Also note a `tmpfs` work dir is RAM-backed and charged to the same limit. Use a
-disk-backed `emptyDir`, never `emptyDir.medium: Memory`. Alert on
-`container_memory_working_set_bytes` against the limit alongside the metrics
-above.
-
-## How the report is stored
-
-One Redis key per job key, holding the whole record including the report envelope,
-under `SCANNER_STORE_REDIS_SCAN_JOB_TTL` (default 1h).
-
-The record is stored gzipped, because it is almost entirely the SPDX document and
-SPDX is highly repetitive JSON. Records written by an older build in plaintext are
-still readable, so a rolling upgrade needs no flush.
-
-Finishing a job is a single `SET`. It used to be `GET`/`SET`/`GET`/`SET` (an
-`UpdateReport` followed by an `UpdateStatus`, each a read-modify-write), which
-moved the whole report across the connection four times per completed scan.
-
-**Redis trust note.** Queued job payloads carry the full scan request, including
-the per-scan Basic robot credential Harbor sends; they sit in Redis until a
-worker takes them (harbor-scanner-trivy has the same property). Treat the
-adapter's Redis as part of the credential trust boundary: keep it in-namespace
-or AUTH-protected, do not share the instance with untrusted tenants, and prefer
-short-lived per-scan robot accounts (Harbor's default) over long-lived ones.
+`SCANNER_STORE_BACKEND=memory` keeps everything in the process instead. Jobs and
+reports are gone after a restart. Use it for development only.
