@@ -43,7 +43,7 @@ const bomEndpoint = "/api/v1/bom"
 // message.
 const maxErrorBody = 4096
 
-// missingParentMarker identifies the one 404 that is recoverable.
+// missingParentMarkers identify the one 404 that is recoverable.
 //
 // autoCreate creates the project being uploaded but NOT its parent, and
 // Dependency-Track rejects the whole upload when parentName names a project that
@@ -52,7 +52,12 @@ const maxErrorBody = 4096
 // nesting rather than to widen the key. Verified against Dependency-Track 5.0.4:
 // PUT /api/v1/project with an upload-scoped key is 403, while the same upload
 // without parentName is 200.
-const missingParentMarker = "parent project could not be found"
+//
+// The wording depends on the Dependency-Track version.
+var missingParentMarkers = []string{
+	"parent project could not be found",   // 5.x
+	"parent component could not be found", // 4.x, seen on 4.14.8
+}
 
 // UploadRequest is one BOM upload.
 type UploadRequest struct {
@@ -138,7 +143,7 @@ func (c *client) Upload(ctx context.Context, req UploadRequest) error {
 
 	// Retry unparented rather than lose the BOM. Nesting is presentation; the
 	// inventory is the point.
-	if err != nil && req.ParentName != "" && strings.Contains(err.Error(), missingParentMarker) {
+	if err != nil && req.ParentName != "" && isMissingParent(err) {
 		slog.Warn("Dependency-Track has no such parent project; uploading unnested. "+
 			"Create it there, or set SCANNER_DTRACK_NEST_UNDER_HARBOR_PROJECT=false to stop trying.",
 			slog.String("parent", req.ParentName),
@@ -155,6 +160,15 @@ func (c *client) Upload(ctx context.Context, req UploadRequest) error {
 		slog.String("version", req.ProjectVersion),
 		slog.String("token", token))
 	return nil
+}
+
+func isMissingParent(err error) bool {
+	for _, marker := range missingParentMarkers {
+		if strings.Contains(err.Error(), marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // submit is one PUT /api/v1/bom, returning the processing token.
