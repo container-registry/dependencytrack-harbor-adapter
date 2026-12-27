@@ -165,7 +165,7 @@ func (f *fetcher) Fetch(ctx context.Context, target Target) (json.RawMessage, er
 //
 // The artifactType filter is re-applied client-side on purpose. A registry is
 // permitted to ignore the filter parameter entirely and return every referrer,
-// and it signals whether it honoured it via OCI-Filters-Applied, which
+// and it signals whether it honored it via OCI-Filters-Applied, which
 // go-containerregistry does not surface. Trusting the server here would hand a
 // cosign signature or an in-toto attestation to the SBOM parser.
 func newestSBOM(descs []v1.Descriptor) *v1.Descriptor {

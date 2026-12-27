@@ -2,8 +2,8 @@ module github.com/container-registry/dependencytrack-harbor-adapter
 
 go 1.26
 
-// GO-2026-5856 (crypto/tls) is fixed in 1.26.5; setup-go resolves this via go-version-file.
-toolchain go1.26.5
+// 1.26.12 has the standard library fixes govulncheck asks for; setup-go reads this via go-version-file.
+toolchain go1.26.12
 
 require (
 	github.com/alicebob/miniredis/v2 v2.38.0
@@ -25,7 +25,7 @@ require (
 	github.com/davecgh/go-spew v1.1.1 // indirect
 	github.com/docker/cli v29.4.3+incompatible // indirect
 	github.com/docker/docker-credential-helpers v0.9.3 // indirect
-	github.com/klauspost/compress v1.18.6 // indirect
+	github.com/klauspost/compress v1.20.2 // indirect
 	github.com/kr/text v0.2.0 // indirect
 	github.com/kylelemons/godebug v1.1.0 // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
