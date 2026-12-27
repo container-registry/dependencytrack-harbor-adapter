@@ -133,7 +133,7 @@ func waitForAdapterReady(timeout time.Duration) error {
 
 // pushFixtureImage pulls a small public image (single linux/amd64 manifest for a
 // stable digest across CI arches), pushes it into the htpasswd registry over plain
-// HTTP, and saves a docker-save tarball for the VEX probe.
+// HTTP, and saves a docker-save tarball for the direct syft run.
 func pushFixtureImage() error {
 	platform := &v1.Platform{OS: "linux", Architecture: "amd64"}
 	img, err := crane.Pull(fixtureImageRef, crane.WithPlatform(platform))
@@ -169,7 +169,7 @@ func pushFixtureImage() error {
 	if err := crane.Save(img, dst, fixtureTarball); err != nil {
 		return fmt.Errorf("saving tarball: %w", err)
 	}
-	// The VEX probe runs syft as uid 65532 against this dir (bind-mounted); make
+	// The direct syft run is uid 65532 against this dir (bind-mounted); make
 	// it world-writable so the nonroot process can write its outputs.
 	_ = os.Chmod(dir, 0o777)
 	return nil
@@ -302,7 +302,7 @@ func TestScanHappyPath_302then200_EnvelopeAndSPDX(t *testing.T) {
 	require.NoError(t, json.Unmarshal(raw, &envelope))
 	assert.Equal(t, sbomMediaType, envelope.MediaType, "envelope media_type must be application/spdx+json")
 	assert.False(t, envelope.GeneratedAt.IsZero(), "envelope must carry generated_at")
-	assert.Equal(t, "syft", envelope.Scanner["name"])
+	assert.Equal(t, "Dependency-Track", envelope.Scanner["name"])
 	require.NotNil(t, envelope.SBOM, "envelope.sbom must be a JSON object")
 
 	assert.Equal(t, "SPDX-2.3", envelope.SBOM["spdxVersion"], "embedded SPDX must be 2.3")
@@ -314,8 +314,8 @@ func TestScanHappyPath_302then200_EnvelopeAndSPDX(t *testing.T) {
 	assert.False(t, hasBomFormat, "SPDX has no bomFormat (that is CycloneDX)")
 
 	// This whole happy path ran under the enrichment-egress blackhole (extra_hosts
-	// -> 192.0.2.1). Completing within the fast budget proves the --offline flag
-	// prevents syft from stalling on deps.dev / clearlydefined.io.
+	// -> 192.0.2.1). Completing within the fast budget proves syft does not wait
+	// on deps.dev / clearlydefined.io.
 	t.Logf("scan completed with enrichment egress blackholed (api.deps.dev / api.clearlydefined.io -> 192.0.2.1)")
 }
 
@@ -377,9 +377,8 @@ func TestScanFailureNonexistentDigest(t *testing.T) {
 }
 
 // TestReadOnlyRootFilesystem asserts the adapter container runs with a read-only
-// root filesystem (D-6). Combined with the syft child env pinning HOME/TMPDIR and
-// the openvex output into the writable per-job workdir, this proves any sidecar
-// syft might write is confined to the workdir (nothing else is writable).
+// root filesystem (D-6). The syft child env points HOME and TMPDIR at the writable
+// work dir, so syft has nowhere else to write.
 func TestReadOnlyRootFilesystem(t *testing.T) {
 	cid := adapterContainerID(t)
 	out, err := exec.Command("docker", "inspect", "--format", "{{.HostConfig.ReadonlyRootfs}}", cid).CombinedOutput()
@@ -405,79 +404,54 @@ func adapterContainerID(t *testing.T) string {
 	return cid
 }
 
-// TestVEXSidecarPinnedToWorkdirAndDiscarded exercises the openvex-sidecar handling
-// with the REAL syft binary from the adapter image, using the exact --output
-// openvex=<workdir>/... flag the wrapper passes, plus a supplement fixture that
-// declares a vulnerability.
-//
-// Verified fact (docs/spike-m1.md Task 4, re-confirmed from source): syft
-// v0.1.0-alpha.55 never populates ResolvedComponent.advisories in ANY production
-// path (every path sets advisories: vec![], including the supplement merge, which
-// ignores the CDX vulnerabilities surface). So the openvex emitter is scaffolding
-// that fires a no-op for every present-day scan; no CLI input can make it write a
-// sidecar. The property that matters is therefore proven directly:
-//   - PINNED: the openvex output path is directed into the per-job workdir, and the
-//     default-name sidecar (syft.openvex.json) never lands in CWD/HOME.
-//   - DISCARDED: the adapter's report envelope carries only .sbom (no vex/openvex
-//     key), and the whole workdir is read-only-confined and swept after the job.
-func TestVEXSidecarPinnedToWorkdirAndDiscarded(t *testing.T) {
+// TestSyftOutputsPinnedToWorkdir runs the REAL syft binary from the adapter image
+// with the output and environment settings the wrapper uses (pkg/syft/wrapper.go).
+// Both documents must land in the per-job workdir in the pinned format versions,
+// and no other file may appear next to them. The source is a local tarball
+// instead of a registry reference, so the test needs no credentials.
+func TestSyftOutputsPinnedToWorkdir(t *testing.T) {
 	require.NotEmpty(t, fixtureTarball)
 	workdir := filepath.Dir(fixtureTarball)
-	wd, _ := os.Getwd()
-	supp := filepath.Join(wd, "testdata", "vex-supplement.cdx.json")
-	require.FileExists(t, supp)
-	// Copy the supplement into the mounted workdir so the container can read it.
-	suppBytes, err := os.ReadFile(supp)
-	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(workdir, "supp.cdx.json"), suppBytes, 0o644))
 
-	// Run syft exactly as the wrapper does: --offline is the global egress flag,
-	// openvex output pinned into the (mounted) workdir alongside the SPDX output.
 	args := []string{
 		"run", "--rm",
 		"--entrypoint", "/usr/local/bin/syft",
-		"-e", "HOME=/vex", "-e", "TMPDIR=/vex", "-e", "SYFT_OFFLINE=1",
-		"-v", workdir + ":/vex",
+		"-e", "HOME=/work", "-e", "TMPDIR=/work",
+		"-e", "SYFT_CHECK_FOR_APP_UPDATE=false",
+		"-e", "SYFT_FILE_METADATA_SELECTION=none",
+		"-v", workdir + ":/work",
 		adapterImage,
-		"--offline", "sbom", "scan",
-		"--image", "/vex/image.tar",
-		"--format", "spdx-2.3-json",
-		"--output", "spdx-2.3-json=/vex/out.spdx.json",
-		"--output", "openvex=/vex/out.vex.json",
-		"--supplement-cdx", "/vex/supp.cdx.json",
-		"--no-oci-cache",
+		"scan", "docker-archive:/work/image.tar",
+		"-o", "spdx-json@2.3=/work/sbom.spdx.json",
+		"-o", "cyclonedx-json@1.6=/work/sbom.cdx.json",
 	}
 	out, err := exec.Command("docker", args...).CombinedOutput()
 	require.NoError(t, err, "syft run failed: %s", string(out))
 
-	// PINNED: the SPDX output landed exactly where the flag directed it.
-	assert.FileExists(t, filepath.Join(workdir, "out.spdx.json"), "SPDX output must be pinned to the workdir path")
-	// The default-name openvex sidecar must never appear anywhere in the workdir
-	// (proves --output openvex=<workdir>/... retargets it; nothing leaks to CWD).
-	assert.NoFileExists(t, filepath.Join(workdir, "syft.openvex.json"), "default-name sidecar must not be written to CWD")
-	// Present-day syft emits no sidecar (scaffolding no-op); there is nothing to
-	// discard, and had it emitted one it would be inside the workdir path above.
-	if _, statErr := os.Stat(filepath.Join(workdir, "out.vex.json")); statErr == nil {
-		t.Logf("openvex sidecar was emitted at the pinned workdir path (would be discarded by the adapter)")
-	} else {
-		t.Logf("syft emitted no openvex sidecar (scaffolding no-op, confirmed); pinned path honored, nothing to leak")
-	}
+	spdx := readJSONObject(t, filepath.Join(workdir, "sbom.spdx.json"))
+	assert.Equal(t, "SPDX-2.3", spdx["spdxVersion"], "Harbor stores SPDX 2.3")
 
-	// DISCARDED: a full adapter scan's report envelope surfaces only .sbom to Harbor.
-	id := postScan(t, fixtureDigest)
-	status, _, _ := pollReport(t, id, 120*time.Second)
-	require.Equal(t, http.StatusOK, status)
-	client := noRedirectClient()
-	resp := getReport(t, client, id, false)
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(resp.Body)
+	cdx := readJSONObject(t, filepath.Join(workdir, "sbom.cdx.json"))
+	assert.Equal(t, "CycloneDX", cdx["bomFormat"])
+	assert.Equal(t, "1.6", cdx["specVersion"], "the CycloneDX version is pinned for Dependency-Track")
+
+	entries, err := os.ReadDir(workdir)
 	require.NoError(t, err)
-	var top map[string]json.RawMessage
-	require.NoError(t, json.Unmarshal(raw, &top))
-	for _, k := range []string{"vex", "openvex", "out.vex", "vex_document"} {
-		_, present := top[k]
-		assert.False(t, present, "report envelope must not surface an openvex sidecar (key %q)", k)
+	var files []string
+	for _, e := range entries {
+		if !e.IsDir() {
+			files = append(files, e.Name())
+		}
 	}
-	_, hasSBOM := top["sbom"]
-	assert.True(t, hasSBOM, "report envelope must carry the .sbom document")
+	assert.ElementsMatch(t, []string{"image.tar", "sbom.spdx.json", "sbom.cdx.json"}, files,
+		"syft must write only the two requested documents")
+}
+
+func readJSONObject(t *testing.T, path string) map[string]any {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var doc map[string]any
+	require.NoError(t, json.Unmarshal(raw, &doc))
+	return doc
 }

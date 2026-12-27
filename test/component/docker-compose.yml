@@ -10,8 +10,8 @@
 #      Egress is therefore blackholed at the enrichment endpoints (extra_hosts ->
 #      RFC5737 TEST-NET-1 192.0.2.1, an unroutable address a connect() hangs on,
 #      simulating the production NetworkPolicy drop). A scan still completes because
-#      the wrapper passes --offline; if --offline regressed, syft would try
-#      api.deps.dev / api.clearlydefined.io, hit the blackhole, and stall.
+#      syft does not call these hosts. If that changes, the scan stalls and the
+#      test fails.
 ---
 services:
   registry:
@@ -49,8 +49,8 @@ services:
       # Bounded scan timeout keeps the failure/latency assertions fast and derives a
       # short worker/lock deadline (LockTTL = timeout + 30s).
       SCANNER_SYFT_TIMEOUT: 90s
-    # Egress blackhole: syft's three enrichment sources both live on these two
-    # hosts (api.deps.dev, api.clearlydefined.io). 192.0.2.1 is RFC5737 unroutable.
+    # Egress blackhole for two public enrichment hosts (api.deps.dev,
+    # api.clearlydefined.io). 192.0.2.1 is RFC5737 unroutable.
     extra_hosts:
       - "api.deps.dev:192.0.2.1"
       - "api.clearlydefined.io:192.0.2.1"
