@@ -29,6 +29,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -275,21 +276,59 @@ var (
 	urlUserinfo = regexp.MustCompile(`://[^/\s"'@]+@`)
 	// Blob storage puts its signature in the query of a redirect URL.
 	urlQuery    = regexp.MustCompile(`(https?://[^\s"'?]+)\?[^\s"']+`)
-	bearerToken = regexp.MustCompile(`(?i)\b(bearer\s+)[a-z0-9._~+/=-]{16,}`)
+	bearerToken = regexp.MustCompile(`(?i)\b(bearer\s+)([a-z0-9._~+/=-]+)`)
+	hexEscape   = regexp.MustCompile(`%[0-9A-F]{2}`)
 )
+
+// bearerWords can follow "bearer" in an error text or in a Www-Authenticate
+// challenge. They are part of the reason, so redact keeps them. A token of any
+// other form is removed, however short it is.
+var bearerWords = map[string]bool{
+	"token": true, "tokens": true, "auth": true, "authentication": true,
+	"authorization": true, "scheme": true, "realm=": true, "error=": true,
+}
 
 // redact removes credentials from syft's stderr. The text goes to the log, to
 // the job record and to Harbor's scan log. syft does not print the credentials
 // itself, but it repeats what the registry or a proxy answered, and that can
 // contain the request's Authorization header or a signed URL.
 func redact(s string, target *Target) string {
-	if target != nil && target.Password != "" {
+	// The same condition as in childEnv: what syft was given can come back.
+	if target != nil && (target.Username != "" || target.Password != "") {
 		basic := base64.StdEncoding.EncodeToString([]byte(target.Username + ":" + target.Password))
-		s = strings.NewReplacer(basic, redacted, target.Password, redacted).Replace(s)
+		pairs := []string{basic, redacted}
+		for _, form := range passwordForms(target.Password) {
+			pairs = append(pairs, form, redacted)
+		}
+		s = strings.NewReplacer(pairs...).Replace(s)
 	}
 	s = urlUserinfo.ReplaceAllString(s, "://"+redacted+"@")
 	s = urlQuery.ReplaceAllString(s, "${1}?"+redacted)
-	return bearerToken.ReplaceAllString(s, "${1}"+redacted)
+	return bearerToken.ReplaceAllStringFunc(s, func(match string) string {
+		parts := bearerToken.FindStringSubmatch(match)
+		if bearerWords[strings.ToLower(strings.TrimRight(parts[2], "."))] {
+			return match
+		}
+		return parts[1] + redacted
+	})
+}
+
+// passwordForms returns the password as it is and as it looks inside a URL. The
+// parts of a URL escape different characters, and the hex digits can be in
+// either case. The plain form is last: it can be the start of an escaped one.
+func passwordForms(password string) []string {
+	if password == "" {
+		return nil
+	}
+	var forms []string
+	for _, escaped := range []string{
+		url.QueryEscape(password),
+		url.PathEscape(password),
+		strings.TrimPrefix(url.UserPassword("", password).String(), ":"),
+	} {
+		forms = append(forms, escaped, hexEscape.ReplaceAllStringFunc(escaped, strings.ToLower))
+	}
+	return append(forms, password)
 }
 
 // truncate bounds stderr copied into an error. The whole message is persisted as

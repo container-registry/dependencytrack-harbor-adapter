@@ -87,3 +87,59 @@ func TestGenerateFailureIsBounded(t *testing.T) {
 	assert.Less(t, len(err.Error()), 2200)
 	assert.Contains(t, err.Error(), "(truncated)")
 }
+
+func TestRedactBearer(t *testing.T) {
+	cases := map[string]struct{ in, want string }{
+		"short token":       {"Authorization: Bearer abc123 rejected", "Authorization: Bearer REDACTED rejected"},
+		"one character":     {"bearer x", "bearer REDACTED"},
+		"looks like a word": {"Bearer token-abc123", "Bearer REDACTED"},
+		// These are the reason for the failure, not a credential.
+		"prose":         {"invalid bearer token: expired", "invalid bearer token: expired"},
+		"end of phrase": {"missing bearer token.", "missing bearer token."},
+		"challenge": {
+			`Www-Authenticate: Bearer realm="https://registry.example/token",error="insufficient_scope"`,
+			`Www-Authenticate: Bearer realm="https://registry.example/token",error="insufficient_scope"`,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.want, redact(tc.in, nil))
+		})
+	}
+}
+
+func TestRedactEscapedPassword(t *testing.T) {
+	target := &Target{Username: "robot", Password: "p@s/s w"}
+	for name, secret := range map[string]string{
+		"plain":          "p@s/s w",
+		"query":          "p%40s%2Fs+w",
+		"path":           "p@s%2Fs%20w",
+		"userinfo":       "p%40s%2Fs%20w",
+		"lower case hex": "p%40s%2fs%20w",
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, "login failed with REDACTED: DENIED", redact("login failed with "+secret+": DENIED", target))
+		})
+	}
+}
+
+func TestRedactPartialCredentials(t *testing.T) {
+	cases := map[string]struct {
+		target Target
+		basic  string
+	}{
+		"username only": {Target{Username: "robot"}, "cm9ib3Q6"},      // robot:
+		"password only": {Target{Password: "s3cr3t"}, "OnMzY3IzdA=="}, // :s3cr3t
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := redact("code 401: Basic "+tc.basic+" rejected for robot", &tc.target)
+			assert.Equal(t, "code 401: Basic REDACTED rejected for robot", got)
+		})
+	}
+}
+
+func TestRedactPlainFormStartsEscapedForm(t *testing.T) {
+	target := &Target{Username: "robot", Password: "pw%"}
+	assert.Equal(t, "with REDACTED or REDACTED", redact("with pw%25 or pw%", target))
+}
