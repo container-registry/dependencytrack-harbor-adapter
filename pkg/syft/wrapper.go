@@ -23,15 +23,17 @@
 package syft
 
 import (
-	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -131,7 +133,8 @@ func (w *wrapper) Generate(ctx context.Context, target Target, jobDir string) (D
 		"registry:" + target.Ref,
 		"-o", spdxFormat + "=" + spdxPath,
 		"-o", cycloneDXFormat + "=" + cdxPath,
-		"-q",
+		// No -q: it also hides the error text, and the reason for a failed pull
+		// would be lost.
 	}
 	if w.cfg.Platform != "" {
 		args = append(args, "--platform", w.cfg.Platform)
@@ -165,7 +168,7 @@ func (w *wrapper) Convert(ctx context.Context, spdx json.RawMessage, jobDir stri
 
 	// No Target: conversion reads a local file and must never touch the network,
 	// so it gets no credentials.
-	if _, err := w.run(ctx, nil, "convert", inPath, "-o", cycloneDXFormat+"="+outPath, "-q"); err != nil {
+	if _, err := w.run(ctx, nil, "convert", inPath, "-o", cycloneDXFormat+"="+outPath); err != nil {
 		return nil, err
 	}
 	return readJSONFile(outPath)
@@ -175,19 +178,15 @@ func (w *wrapper) run(ctx context.Context, target *Target, args ...string) (stri
 	cmd := exec.CommandContext(ctx, w.cfg.Binary, args...)
 	cmd.Env = w.childEnv(target)
 
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
 	started := time.Now()
-	err := cmd.Run()
+	stdout, err := cmd.Output()
 	slog.Debug("syft finished",
 		slog.String("args", strings.Join(args, " ")),
 		slog.Duration("took", time.Since(started)),
 		slog.Bool("ok", err == nil))
 
 	if err == nil {
-		return stdout.String(), nil
+		return string(stdout), nil
 	}
 
 	// The deadline check comes first: an exec.ExitError from a killed process
@@ -197,9 +196,17 @@ func (w *wrapper) run(ctx context.Context, target *Target, args ...string) (stri
 		return "", &Error{Category: CategoryTimeout, Cause: fmt.Errorf("syft timed out: %w", ctxErr)}
 	}
 
+	// Output keeps only the first and last 32 KiB of stderr. syft copies the
+	// registry's answer into its errors, so the size is not ours to trust.
+	var stderr string
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		stderr = string(exitErr.Stderr)
+	}
 	return "", &Error{
-		Category: classify(stderr.String()),
-		Cause:    fmt.Errorf("running syft: %w: %s", err, truncate(stderr.String())),
+		Category: classify(stderr),
+		// Redact before truncating: a secret cut in half would not match.
+		Cause: fmt.Errorf("running syft: %w: %s", err, truncate(redact(stderr, target))),
 	}
 }
 
@@ -261,6 +268,67 @@ func readJSONFile(path string) (json.RawMessage, error) {
 		return nil, &Error{Category: CategoryAdapter, Cause: fmt.Errorf("%s is not valid JSON", filepath.Base(path))}
 	}
 	return json.RawMessage(data), nil
+}
+
+const redacted = "REDACTED"
+
+var (
+	urlUserinfo = regexp.MustCompile(`://[^/\s"'@]+@`)
+	// Blob storage puts its signature in the query of a redirect URL.
+	urlQuery    = regexp.MustCompile(`(https?://[^\s"'?]+)\?[^\s"']+`)
+	bearerToken = regexp.MustCompile(`(?i)\b(bearer\s+)([a-z0-9._~+/=-]+)`)
+	hexEscape   = regexp.MustCompile(`%[0-9A-F]{2}`)
+)
+
+// bearerWords can follow "bearer" in an error text or in a Www-Authenticate
+// challenge. They are part of the reason, so redact keeps them. A token of any
+// other form is removed, however short it is.
+var bearerWords = map[string]bool{
+	"token": true, "tokens": true, "auth": true, "authentication": true,
+	"authorization": true, "scheme": true, "realm=": true, "error=": true,
+}
+
+// redact removes credentials from syft's stderr. The text goes to the log, to
+// the job record and to Harbor's scan log. syft does not print the credentials
+// itself, but it repeats what the registry or a proxy answered, and that can
+// contain the request's Authorization header or a signed URL.
+func redact(s string, target *Target) string {
+	// The same condition as in childEnv: what syft was given can come back.
+	if target != nil && (target.Username != "" || target.Password != "") {
+		basic := base64.StdEncoding.EncodeToString([]byte(target.Username + ":" + target.Password))
+		pairs := []string{basic, redacted}
+		for _, form := range passwordForms(target.Password) {
+			pairs = append(pairs, form, redacted)
+		}
+		s = strings.NewReplacer(pairs...).Replace(s)
+	}
+	s = urlUserinfo.ReplaceAllString(s, "://"+redacted+"@")
+	s = urlQuery.ReplaceAllString(s, "${1}?"+redacted)
+	return bearerToken.ReplaceAllStringFunc(s, func(match string) string {
+		parts := bearerToken.FindStringSubmatch(match)
+		if bearerWords[strings.ToLower(strings.TrimRight(parts[2], "."))] {
+			return match
+		}
+		return parts[1] + redacted
+	})
+}
+
+// passwordForms returns the password as it is and as it looks inside a URL. The
+// parts of a URL escape different characters, and the hex digits can be in
+// either case. The plain form is last: it can be the start of an escaped one.
+func passwordForms(password string) []string {
+	if password == "" {
+		return nil
+	}
+	var forms []string
+	for _, escaped := range []string{
+		url.QueryEscape(password),
+		url.PathEscape(password),
+		strings.TrimPrefix(url.UserPassword("", password).String(), ":"),
+	} {
+		forms = append(forms, escaped, hexEscape.ReplaceAllStringFunc(escaped, strings.ToLower))
+	}
+	return append(forms, password)
 }
 
 // truncate bounds stderr copied into an error. The whole message is persisted as
