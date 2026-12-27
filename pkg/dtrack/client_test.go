@@ -146,33 +146,46 @@ func TestBaseURLTrailingSlashIsNormalized(t *testing.T) {
 // parent that does not exist is rejected outright. Losing the whole inventory
 // over a presentational detail is the wrong trade, and widening the API key to
 // PORTFOLIO_MANAGEMENT_CREATE just to create a folder is worse.
+//
+// The wording differs between Dependency-Track major versions.
 func TestUploadRetriesWithoutAMissingParent(t *testing.T) {
-	var bodies []bomSubmitRequest
+	cases := []struct {
+		name     string
+		response string
+	}{
+		{"Dependency-Track 5.x", "The parent project could not be found."},
+		{"Dependency-Track 4.14.8", "The parent component could not be found."},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var bodies []bomSubmitRequest
 
-	client, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
-		var req bomSubmitRequest
-		body, _ := io.ReadAll(r.Body)
-		require.NoError(t, json.Unmarshal(body, &req))
-		bodies = append(bodies, req)
+			client, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+				var req bomSubmitRequest
+				body, _ := io.ReadAll(r.Body)
+				require.NoError(t, json.Unmarshal(body, &req))
+				bodies = append(bodies, req)
 
-		if req.ParentName != "" {
-			w.WriteHeader(http.StatusNotFound)
-			_, _ = w.Write([]byte("The parent project could not be found."))
-			return
-		}
-		_, _ = w.Write([]byte(`{"token":"tok-2"}`))
-	})
+				if req.ParentName != "" {
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = w.Write([]byte(tc.response))
+					return
+				}
+				_, _ = w.Write([]byte(`{"token":"tok-2"}`))
+			})
 
-	err := client.Upload(context.Background(), UploadRequest{
-		ProjectName: "library/alpine", ProjectVersion: "sha256:deadbeef",
-		ParentName: "library", CycloneDX: json.RawMessage(`{}`),
-	})
-	require.NoError(t, err, "a missing parent must not lose the BOM")
+			err := client.Upload(context.Background(), UploadRequest{
+				ProjectName: "library/alpine", ProjectVersion: "sha256:deadbeef",
+				ParentName: "library", CycloneDX: json.RawMessage(`{}`),
+			})
+			require.NoError(t, err, "a missing parent must not lose the BOM")
 
-	require.Len(t, bodies, 2, "expected one attempt with the parent and one without")
-	assert.Equal(t, "library", bodies[0].ParentName)
-	assert.Empty(t, bodies[1].ParentName)
-	assert.Equal(t, "library/alpine", bodies[1].ProjectName, "the retry must carry the same project")
+			require.Len(t, bodies, 2, "expected one attempt with the parent and one without")
+			assert.Equal(t, "library", bodies[0].ParentName)
+			assert.Empty(t, bodies[1].ParentName)
+			assert.Equal(t, "library/alpine", bodies[1].ProjectName, "the retry must carry the same project")
+		})
+	}
 }
 
 // Only the missing-parent 404 is recoverable. Retrying a schema rejection would
