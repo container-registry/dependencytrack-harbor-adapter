@@ -99,13 +99,22 @@ func (w *worker) Start(ctx context.Context) {
 }
 
 // requeueOrphans moves payloads a previous run left on the processing list back
-// onto the job list. With one adapter instance (the shipped deployment) anything
-// found here is an orphan by definition. With several replicas this can requeue
-// a job another replica is still scanning; the SetNX job lock keeps it from
-// running twice concurrently and the terminal store writes are idempotent, so
-// the cost is a duplicate scan, never a wrong result.
+// onto the job list, after releasing the locks that run held on them. With one
+// adapter instance (the shipped deployment) anything found here is an orphan by
+// definition. With several replicas this can requeue a job another replica is
+// still scanning, and since its lock is released too, both may scan it at the
+// same time. The store keeps a finished record when the duplicate fails later,
+// but a duplicate that fails first shows Failed until the other scan finishes.
+//
+// Nothing moves unless every lock is released: a payload requeued with its lock
+// is skipped and acknowledged, while a parked one waits for the next Start.
 func (w *worker) requeueOrphans(ctx context.Context) {
 	src, dst := redisProcessingList(w.namespace), redisJobList(w.namespace)
+	if err := w.releaseOrphanLocks(ctx, src); err != nil {
+		slog.Error("In-flight scan jobs from a previous run stay parked until the next start",
+			slog.String("err", err.Error()))
+		return
+	}
 	moved := 0
 	for {
 		// RIGHT->LEFT preserves FIFO order: the tail of the processing list lands
@@ -124,6 +133,28 @@ func (w *worker) requeueOrphans(ctx context.Context) {
 	if moved > 0 {
 		slog.Info("Requeued scan jobs a previous run left in-flight", slog.Int("count", moved))
 	}
+}
+
+// releaseOrphanLocks deletes the job lock of every payload on the processing
+// list. The worker that took those locks is gone. Left in place, a lock makes the
+// next worker skip the requeued job and acknowledge it, which loses the job. This
+// runs before the payloads move, so a crash in between leaves them on the
+// processing list for the next Start.
+func (w *worker) releaseOrphanLocks(ctx context.Context, processingList string) error {
+	payloads, err := w.rdb.LRange(ctx, processingList, 0, -1).Result()
+	if err != nil {
+		return xerrors.Errorf("listing in-flight scan jobs: %w", err)
+	}
+	for _, payload := range payloads {
+		var j Job
+		if err := json.Unmarshal([]byte(payload), &j); err != nil {
+			continue // Never locked: scanArtifact rejects it before the lock.
+		}
+		if err := w.rdb.Del(ctx, redisLockKey(w.namespace, j.ID())).Err(); err != nil {
+			return xerrors.Errorf("releasing the lock of scan job %s: %w", j.Key.ID, err)
+		}
+	}
+	return nil
 }
 
 func (w *worker) Stop() {

@@ -3,8 +3,10 @@ package queue
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -253,6 +255,96 @@ func TestInFlightJobSurvivesWorkerCrash(t *testing.T) {
 		n, err := rdb.LLen(context.Background(), redisProcessingList(ns)).Result()
 		return err == nil && n == 0
 	}, 5*time.Second, 20*time.Millisecond, "completed jobs must be removed from the processing list")
+}
+
+// TestRequeuedJobRunsDespiteItsOldLock is the crash as it really happens: the
+// worker dies holding the job lock, so Redis has both the parked payload and the
+// lock when the next Start runs. A requeue that keeps the lock gets the job
+// skipped as a duplicate and acknowledged, and Harbor polls a Pending record
+// until its TTL.
+func TestRequeuedJobRunsDespiteItsOldLock(t *testing.T) {
+	_, rdb := newTestRedis(t)
+	const ns = "test.ns"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	j := Job{Name: scanArtifactJobName, Key: job.ScanJobKey{ID: "crashed-job", MIMEType: api.MimeTypeSecuritySBOMReport, MediaType: api.MediaTypeSPDX}, Args: Args{ScanRequest: &harbor.ScanRequest{}}}
+	payload, err := json.Marshal(j)
+	require.NoError(t, err)
+	require.NoError(t, rdb.RPush(ctx, redisProcessingList(ns), payload).Err())
+	require.NoError(t, rdb.SetNX(ctx, redisLockKey(ns, j.ID()), "", time.Hour).Err())
+	// A lock with no parked payload is not an orphan and must be left alone.
+	otherLock := redisLockKey(ns, "other-job")
+	require.NoError(t, rdb.SetNX(ctx, otherLock, "", time.Hour).Err())
+
+	ctrl := &countingController{}
+	w := NewWorker(etc.JobQueue{Namespace: ns, WorkerConcurrency: 1}, time.Minute, rdb, ctrl)
+	w.Start(ctx)
+	t.Cleanup(w.Stop)
+
+	require.Eventually(t, func() bool { return ctrl.count() == 1 }, 5*time.Second, 20*time.Millisecond,
+		"a requeued job must run even though the crashed worker left its lock behind")
+	held, err := rdb.Exists(ctx, otherLock).Result()
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, held, "only locks of requeued jobs may be released")
+}
+
+// failCommand makes one Redis command fail until it is healed.
+type failCommand struct {
+	name   string
+	healed atomic.Bool
+}
+
+func (f *failCommand) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (f *failCommand) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if cmd.Name() == f.name && !f.healed.Load() {
+			err := errors.New("redis: connection lost")
+			cmd.SetErr(err)
+			return err
+		}
+		return next(ctx, cmd)
+	}
+}
+
+func (f *failCommand) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
+// TestOrphansStayParkedWhenALockIsNotReleased: a payload requeued with its old
+// lock is skipped and acknowledged, which loses the job. When a lock cannot be
+// released the payload must stay on the processing list for the next Start.
+func TestOrphansStayParkedWhenALockIsNotReleased(t *testing.T) {
+	for _, command := range []string{"lrange", "del"} {
+		t.Run(command, func(t *testing.T) {
+			_, rdb := newTestRedis(t)
+			const ns = "test.ns"
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			j := Job{Name: scanArtifactJobName, Key: job.ScanJobKey{ID: "crashed-job", MIMEType: api.MimeTypeSecuritySBOMReport, MediaType: api.MediaTypeSPDX}, Args: Args{ScanRequest: &harbor.ScanRequest{}}}
+			payload, err := json.Marshal(j)
+			require.NoError(t, err)
+			require.NoError(t, rdb.RPush(ctx, redisProcessingList(ns), payload).Err())
+			require.NoError(t, rdb.SetNX(ctx, redisLockKey(ns, j.ID()), "", time.Hour).Err())
+
+			fault := &failCommand{name: command}
+			rdb.AddHook(fault)
+			ctrl := &countingController{}
+			w := NewWorker(etc.JobQueue{Namespace: ns, WorkerConcurrency: 1}, time.Minute, rdb, ctrl)
+			w.(*worker).requeueOrphans(ctx)
+
+			assert.EqualValues(t, 0, rdb.LLen(ctx, redisJobList(ns)).Val(), "a job that may still be locked must not be requeued")
+			assert.EqualValues(t, 1, rdb.LLen(ctx, redisProcessingList(ns)).Val(), "the payload must stay parked")
+
+			fault.healed.Store(true)
+			w.Start(ctx)
+			t.Cleanup(w.Stop)
+			require.Eventually(t, func() bool { return ctrl.count() == 1 }, 5*time.Second, 20*time.Millisecond,
+				"the next start must run the parked job")
+		})
+	}
 }
 
 // noopStore satisfies persistence.Store for the enqueue path; these tests care

@@ -172,6 +172,27 @@ func TestFailIfQueuedOnlyClaimsQueuedRecords(t *testing.T) {
 	})
 }
 
+// TestUpdateStatusKeepsAFinishedRecord: a requeued job can run again after, or
+// next to, the scan that finished it. Neither its Pending write nor its failure
+// may replace the stored result.
+func TestUpdateStatusKeepsAFinishedRecord(t *testing.T) {
+	_, s, _ := newTestStore(t)
+	ctx := context.Background()
+	key := testKey()
+	report := json.RawMessage(`{"media_type":"application/spdx+json","sbom":{}}`)
+	require.NoError(t, s.Create(ctx, job.ScanJob{Key: key, Status: job.Queued}))
+	require.NoError(t, s.Finish(ctx, key, report))
+
+	require.NoError(t, s.UpdateStatus(ctx, key, job.Pending))
+	require.NoError(t, s.UpdateStatus(ctx, key, job.Failed, "pull failed"))
+
+	got, err := s.Get(ctx, key)
+	require.NoError(t, err)
+	assert.Equal(t, job.Finished, got.Status)
+	assert.Empty(t, got.Error)
+	assert.JSONEq(t, string(report), string(got.Report))
+}
+
 // TestFinishFailsOnExpiredKey keeps the SetXX guarantee after the Get was
 // dropped: a job whose TTL elapsed during a long scan must not be resurrected as
 // a record Harbor would then poll forever.

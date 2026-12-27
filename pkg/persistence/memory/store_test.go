@@ -92,3 +92,20 @@ func TestGetReturnsAnIndependentReport(t *testing.T) {
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"a":1}`, string(again.Report), "the stored report must be unaffected")
 }
+
+// TestMemoryStoreUpdateStatusKeepsAFinishedRecord mirrors the Redis contract.
+func TestMemoryStoreUpdateStatusKeepsAFinishedRecord(t *testing.T) {
+	s := NewStore()
+	ctx := context.Background()
+	k := key()
+	require.NoError(t, s.Create(ctx, job.ScanJob{Key: k, Status: job.Queued}))
+	require.NoError(t, s.Finish(ctx, k, json.RawMessage(`{}`)))
+
+	require.NoError(t, s.UpdateStatus(ctx, k, job.Pending))
+	require.NoError(t, s.UpdateStatus(ctx, k, job.Failed, "pull failed"))
+
+	got, err := s.Get(ctx, k)
+	require.NoError(t, err)
+	assert.Equal(t, job.Finished, got.Status)
+	assert.Empty(t, got.Error)
+}
