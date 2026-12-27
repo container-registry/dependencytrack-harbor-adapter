@@ -247,8 +247,10 @@ used syft, and it did not match this measurement.
 - Change the size cap and the container memory limit together.
 - Keep `SCANNER_JOB_QUEUE_WORKER_CONCURRENCY` at `1` and add replicas instead. Each
   scan that runs at the same time needs its own memory.
-- The size check reads only the manifest. If it fails, the scan still runs, and
-  `image_probe_failures_total` goes up.
+- The size check reads only the manifest. An image over the cap fails with the
+  category `ImageTooLarge` and is not pulled. If the manifest cannot be read, the
+  scan runs without the check, and
+  `harbor_scanner_dependencytrack_image_probe_failures_total` goes up.
 
 ## What is stored in Redis
 

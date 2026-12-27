@@ -65,6 +65,8 @@ services:
       SCANNER_DTRACK_API_KEY: ${DT_API_KEY:?set it in .env}
     user: "65532:65532"
     read_only: true
+    # An image of 826 MB compressed peaked at 806 MB. If you raise
+    # SCANNER_SYFT_MAX_IMAGE_SIZE (1 GiB by default), raise this too.
     mem_limit: 2g
     # On disk. A tmpfs would count against the memory limit.
     volumes:
